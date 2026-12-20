@@ -1,5 +1,4 @@
 import tkinter as tk
-import random                       # only used in make_party()
 import time
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -7,15 +6,15 @@ import numpy as np
 import operator
 import re               # using this in lieu of rstrip in block_analysis() and a few other places, but it's not working
 
-import character
 import datalocus
 import selectclass
 import attributes
 import psionics
+import gameservices                 # headless command surface (Phase 3)
+import generationconfig             # headless generation knobs (Phase 2)
 from gameevents import EventBus
 from party import Party, PartyEventType
 from character import CharacterEventType
-from savegamestat import PickleHandler      # this has to be explicitly imported
 
 
 class CharacterInterface:
@@ -25,27 +24,26 @@ class CharacterInterface:
         self._setup_party_event_listeners()             # subscribes to party events
         self._setup_character_event_listeners()         # subscribes to character events
         self.display_text = ['']
-        self.level = level
-        self.minmaxlevel = {"min": level, "max": level}       # only used during full party gen
-        self.bulk_attributes = {"level": 1, "charclass": "ANY", "race": "ANY", "gender": "ANY", "samplesize": 1000,
-                                "dual_class": True, "oa_freq": "2.5% (default)"}
+        self.config = generationconfig.GenerationConfig()   # single owner of all generation knobs
+        self.config.set_level(level)
+        self.config.set_min_level(level)
+        self.config.set_max_level(level)
         self.master = master
-        self.selected_character = character.Character(self.level, event_bus=self.event_bus)
+        self.selected_character = gameservices.generate_character(self.config, event_bus=self.event_bus)
         self.master.attributes('-fullscreen', True)
         self.master.title("Interface Template")
         self.master.configure(relief="ridge", bd=16)
         self.file_dict = []
 
-        self.gender = "random"                  # accepts "random", "male" or "female"
         self.tk_variable = tk.IntVar()          # this is establishing type=Int for the dropdown menu in head_controls
 
-        root.option_add('*Frame.background', '#000000')     # tkinter class globals
-        root.option_add('*Label.background', '#000000')
-        root.option_add('*Label.foreground', '#FFFFFF')
-        root.option_add('*Label.font', ('Courier', 12))
-        root.option_add('*Button.background', '#000000')
-        root.option_add('*Button.foreground', '#FFFFFF')
-        root.option_add('*Button.font', ('Courier', 12))
+        self.master.option_add('*Frame.background', '#000000')     # tkinter class globals
+        self.master.option_add('*Label.background', '#000000')
+        self.master.option_add('*Label.foreground', '#FFFFFF')
+        self.master.option_add('*Label.font', ('Courier', 12))
+        self.master.option_add('*Button.background', '#000000')
+        self.master.option_add('*Button.foreground', '#FFFFFF')
+        self.master.option_add('*Button.font', ('Courier', 12))
 
         self.master.grid_propagate(False)       # locks the internal configuration of self.master's grid
         for k in range(4):                      # generates the 6x4 grid
@@ -143,10 +141,13 @@ class CharacterInterface:
                                         text="Expanded Party", relief="flat", underline=9)
 
         # --- dual-class & OA UI controls ---
-        self.dual_class_var = tk.BooleanVar(value=bool(self.bulk_attributes["dual_class"])) # shared across all screens
+        self.dual_class_var = tk.BooleanVar(value=self.config.dual_class_enabled)  # shared across all screens
         self.dual_class_button = tk.Button(self.control_label, text="Dual Class", width=12,
                                            command=lambda: self.initiate_dual_class_ui(), relief="flat")
         self.oa_freq_var = tk.StringVar()
+        self.member_level_var = tk.StringVar()      # Method VI char-sheet level picker (tied to config.level)
+        self.method_vi_active = False               # True while Method VI is the active generation context;
+        #                                             governs which controls the char-sheet settings panel shows
 
         self.start_label = ''    # establishes all label_text values as strings
 
@@ -199,7 +200,6 @@ class CharacterInterface:
         self.frameleft = tk.Frame()                 # left frame of bulk generation report
         self.frameright = tk.Frame()                # right frame of bulk generation report
         self.save_frame = tk.Frame()                # save/load screen
-        # self.settings_panel = tk.Frame()            # header_controls() settings panel NOT IN USE, ~1489-1512
         self.method_info_label = tk.Label()         # the small, gray-text method labels
 
         self.button = tk.Button()
@@ -227,6 +227,7 @@ class CharacterInterface:
         self.event_bus.subscribe(CharacterEventType.ATTRIBUTE_CHANGED, self._on_attribute_changed)
         self.event_bus.subscribe(CharacterEventType.AGE_CHANGED, self._on_age_changed)
         self.event_bus.subscribe(CharacterEventType.CHARACTER_TRANSFORMED, self._on_character_transformed)
+        self.event_bus.subscribe(CharacterEventType.DUAL_CLASS_ELIGIBLE, self._on_dual_class_eligible)
 
     def _on_character_renamed(self, event):         # handles CHARACTER_RENAMED event
         old, new = event.data['old_name'], event.data['new_name']
@@ -255,6 +256,10 @@ class CharacterInterface:
     def _on_age_changed(event):               # handles AGE_CHANGED event (silent)
         print(f"[EVENT] {event.data['name']} age category: "
               f"{event.data['old_category']} -> {event.data['new_category']}")
+
+    @staticmethod
+    def _on_dual_class_eligible(event):             # handles DUAL_CLASS_ELIGIBLE event (Phase 4 decision pattern)
+        print(f"[EVENT] {event.data['name']} may dual-class: {event.data['options']}")
 
     def _on_character_transformed(self, event):     # handles CHARACTER_TRANSFORMED event
         self.display_text[0] = event.data['message']
@@ -288,6 +293,7 @@ class CharacterInterface:
 
     def update_charsheet(self):
         print(self.selected_character.__dict__)
+        self._build_settings_frame()                # method-aware panel: OA + level only on Method VI
         self.update_character_frame()
         self.update_party_frame()
         self.display_label['text'] = self.display_text[0]
@@ -307,12 +313,36 @@ class CharacterInterface:
         widgets = [(self.party_frame, 0), (self.hps_label, 1), (self.acs_label, 2), (self.th_label, 3)]
         for widget, col in widgets:
             widget.grid(row=0, column=col, rowspan=2, sticky='nsew')
+        # Character-sheet generation settings live on member_frame — NOT
+        # party_frame — so they survive update_party_frame() refreshes. Their
+        # content is method-aware (see _build_settings_frame) and rebuilt on
+        # every update_charsheet(); placed below the 8 party slots.
+        self.settings_frame = None
+        self._build_settings_frame()
+
+    def _build_settings_frame(self):
+        """(Re)build the character-sheet settings panel on member_frame with the
+        controls appropriate to the active method. Method VI shows the OA-blend
+        dropdown, the auto dual-class toggle, and a level picker (tied to the
+        shared config level via self.levelset). Methods I-V show only the auto
+        dual-class toggle — an OA assignment is a generation-time roll, not a
+        level-up transition, so there is nothing for an OA control to act on once
+        a single unit already exists."""
+        if getattr(self, 'settings_frame', None) is not None:
+            self.settings_frame.destroy()
+        self.settings_frame = self._generation_settings_panel(
+            self.member_frame,
+            include_oa=self.method_vi_active,
+            include_dual=True,
+            include_level=self.method_vi_active)
+        self.settings_frame.place(relx=0.02, rely=0.62)
 
     def update_party_frame(self, buttons=True):                     # updates the party frame
         self.member_frame.lift()                                    # undoes the lower() from clear_party_popup()
         self.party_frame.destroy()                                  # resets party label frame
         self.party_frame = tk.Frame(master=self.member_frame)
         self.party_frame.grid(row=0, column=0, rowspan=2, sticky='nsew')
+        self.settings_frame.lift()                  # keeps generation settings above the rebuilt party_frame
         display_acs, display_hps, display_th = 'AC', 'HP', 'TH'
         display_names = tk.Label(master=self.party_frame, anchor='w', justify="left", text='   Members')
         display_names.place(x=5, y=4, height=20, relwidth=1.0)
@@ -369,8 +399,7 @@ class CharacterInterface:
 
     def reroll(self, dummy_val=''):                 # generates a new character and refreshes label text
         self.display_text[0] = dummy_val            # look, I'm just getting rid of that argument warning
-        self.selected_character = character.Character(self.level, event_bus=self.event_bus,
-                                                      auto_dual_class=False)
+        self.selected_character = gameservices.generate_character(self.config, event_bus=self.event_bus)
         self.nonmember_buttons()
         self.update_charsheet()                     # this is the only char-gen method that doesn't unbind hotkeys
 
@@ -453,78 +482,35 @@ class CharacterInterface:
         self.update_charsheet()
 
     def drain(self):                                        # drains one level from current character
-        self.selected_character.drain_level()
+        gameservices.drain_level(self.selected_character)
         self.update_charsheet()
         (self.member_buttons if self.selected_character in self.party else self.nonmember_buttons)()
         self.display_text[0] = ''
 
     def boost(self):                                        # awards 1,000 xp to current character
-        self.selected_character.auto_dual_class = False
-        self.selected_character.award_xp(1000)
+        gameservices.award_xp(self.selected_character, 1000, config=self.config)
         self.update_charsheet()
         (self.member_buttons if self.selected_character in self.party else self.nonmember_buttons)()
         self.display_text[0] = ''
 
     def adjust_attribute(self, attr, adj):                  # modifies an attribute by the value of adj
         attr_list = ['Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com']
-        self.selected_character.change_attribute(attr_list[int(attr)], adj)
+        gameservices.adjust_attribute(self.selected_character, attr_list[int(attr)], adj)
         self.update_charsheet()
         (self.member_buttons if self.selected_character in self.party else self.nonmember_buttons)()
 
     # --- dual-class UI helpers ---
 
-    def _dual_class_eligible_ui(self):
-        """True when selected_character can dual-class interactively.
-
-        Bard stage 2→3: Thief|Fighter with intended_class='Bard', Thief level 5–8.
-        Standard + bard stage 1→2: single class, level >= 2, has any valid destinations
-            (bard_track_eligible() adds 'Bard' to the picker when applicable).
-        """
-        c = self.selected_character
-        lvl = int(max(c.level))
-        # --- Bard stage 2→3: Thief|Fighter → Bard --------------------------------
-        if (c.intended_class == 'Bard'
-                and c.dual_class is not None
-                and 'fighter_level' not in c.dual_class
-                and 'Thief' in c.classes
-                and 5 <= lvl <= 8
-                and selectclass.bard_eligible(c.attributes)):
-            return True
-        # --- Standard + bard stage 1→2 ------------------------------------------
-        if c.dual_class is not None or len(c.classes) != 1 or lvl < 2:
-            return False
-        if bool(selectclass.dual_class_options(c.classes[0], c.attributes, c.alignment, c.race)):
-            return True
-        if selectclass.bard_track_eligible(c.classes[0], c.attributes, c.alignment, c.race, lvl):
-            return True
-        return False
-
     def _pack_dual_class_controls(self):
-        """Pack the Dual Class action button when the current character is manually eligible."""
-        if self._dual_class_eligible_ui():
+        """Pack the Dual Class action button when the current character is manually eligible.
+        Eligibility now lives on the domain: Character.interactive_dual_class_options()."""
+        if self.selected_character.interactive_dual_class_options():
             self.dual_class_button.pack(side='left')
 
     def initiate_dual_class_ui(self):
-        """Trigger dual-class transition for selected_character; prompt for destination if needed."""
-        c = self.selected_character
-        lvl = int(max(c.level))
-        # --- Bard stage 2→3: Thief|Fighter → Bard --------------------------------
-        if (c.intended_class == 'Bard'
-                and c.dual_class is not None
-                and 'fighter_level' not in c.dual_class
-                and 'Thief' in c.classes):
-            c.initiate_dual_class('Bard', starting_xp=0)
-            self.display_text[0] = f"{c.character_name} becomes a Bard"
-            self.update_charsheet()
-            if c in self.party:
-                self.member_buttons()
-            else:
-                self.nonmember_buttons()
-            return
-        # --- Standard + bard stage 1→2 ------------------------------------------
-        options = selectclass.dual_class_options(c.classes[0], c.attributes, c.alignment, c.race)
-        if selectclass.bard_track_eligible(c.classes[0], c.attributes, c.alignment, c.race, lvl):
-            options = options + ['Bard']    # Bard appears alongside other destinations
+        """Trigger dual-class transition for selected_character; prompt for destination if needed.
+        Options come from the domain; single option (incl. bard stage 2→3) applies directly."""
+        options = self.selected_character.interactive_dual_class_options()
         if not options:
             return
         if len(options) == 1:
@@ -533,14 +519,14 @@ class CharacterInterface:
             self._dual_class_picker(options)
 
     def _apply_dual_class(self, destination):
-        """Call the domain method, then refresh the UI."""
+        """Call the service command, then refresh the UI.  The bard-track
+        translation ('Bard' → intended_class + Thief) is a domain rule now."""
         c = self.selected_character
-        if destination == 'Bard':
-            # 'Bard' in the picker means: enter bard track → transition to Thief
-            c.intended_class = 'Bard'
-            destination = 'Thief'
-        c.initiate_dual_class(destination)
-        self.display_text[0] = f"{c.character_name} transitions to {destination}"
+        gameservices.choose_dual_class(c, destination)
+        if c.classes == ['Bard']:
+            self.display_text[0] = f"{c.character_name} becomes a Bard"
+        else:
+            self.display_text[0] = f"{c.character_name} transitions to {c.classes[0]}"
         self.update_charsheet()
         if c in self.party:
             self.member_buttons()
@@ -616,7 +602,7 @@ class CharacterInterface:
 
     def name_character(self):                           # names character
         temp_n = self.name_slot.get()                   # captures name text...
-        self.selected_character.rename(temp_n)          # domain method sets name and emits CHARACTER_RENAMED event
+        gameservices.rename(self.selected_character, temp_n)    # emits CHARACTER_RENAMED via domain
         self.method_label.destroy()                     # manual rem. of temp label (update_party_frame(buttons=False))
         # self.close_selection_frame.configure(state='normal')     # restoration of main menu button
         self.update_charsheet()                         # update_charsheet()
@@ -718,6 +704,7 @@ class CharacterInterface:
     def methodi_header(self, attribs=None):
         if attribs is None:
             attribs = attributes.methodi()
+        self.method_vi_active = False                # I-V char sheet: dual-class toggle only (no OA)
         self.update_newchar_button(self.methodi_header)
         self.headerdefaults(attribs)
         self.selectionframe_open(attribs)
@@ -728,6 +715,7 @@ class CharacterInterface:
     def methodii_header(self, attribs=None):
         if attribs is None:
             attribs = attributes.methodii()
+        self.method_vi_active = False                # I-V char sheet: dual-class toggle only (no OA)
         self.update_newchar_button(self.methodii_header)
         self.headerdefaults(attribs)
         self.selectionframe_open(attribs)
@@ -755,6 +743,7 @@ class CharacterInterface:
     def methodiii_header(self, attribs=None):
         if attribs is None:
             attribs = attributes.methodiii()
+        self.method_vi_active = False                # I-V char sheet: dual-class toggle only (no OA)
         self.update_newchar_button(self.methodiii_header)
         self.common_header_elements()
         for i, width in enumerate([5, 1, 1, 1, 1, 1, 1, 1, 1]):  # column widths
@@ -777,6 +766,7 @@ class CharacterInterface:
     def methodiv_header(self, attribs=None, selection=13):
         if attribs is None:
             attribs = attributes.methodiv()
+        self.method_vi_active = False                # I-V char sheet: dual-class toggle only (no OA)
         self.update_newchar_button(self.methodiv_header)
         self.common_header_elements()
         attr_names = [["Str:", "Int:", "Wis:", "Dex:", "Con:", "Cha:", "Com:"]]
@@ -807,6 +797,7 @@ class CharacterInterface:
         self.selectionframe_open(attribs[selection])
 
     def methodv_header(self, charclass=None, attribs=(18, 18, 18, 18, 18, 18, 18)):
+        self.method_vi_active = False                # I-V char sheet: dual-class toggle only (no OA)
         self.update_newchar_button(self.methodv_header)
         self.common_header_elements()
         self.attributes_frame.grid_propagate(False)
@@ -833,6 +824,7 @@ class CharacterInterface:
         self.selectionframe_methodv(charclass, attribs)
 
     def methodvi_header(self):      # do we want the per-level / per class comparisons (primarily hp, but also thaco)
+        self.method_vi_active = True                 # char sheet shows OA blend + level picker + dual-class toggle
         self.update_newchar_button(self.reroll)
         self.common_header_elements()
         # self.header_controls(rr=False)            # controls will live in selectionframe
@@ -882,86 +874,119 @@ class CharacterInterface:
         option_levels = list(range(1, 17))                          # we begin populating the 5 dropdown arrays
         eligibility_object, maximums = selectclass.IsEligible(), [18, 18, 18, 18, 18, 18]
         eligibility_object.eligible(maximums)
-        if self.bulk_attributes["charclass"] == "ANY":
+        if self.config.bulk_charclass == "ANY":
             option_races = ["ANY"] + eligibility_object.eligible_races
         else:
-            eligibility_object.filtered_eligibility(maximums, self.bulk_attributes["charclass"])
+            eligibility_object.filtered_eligibility(maximums, self.config.bulk_charclass)
             option_races = ["ANY"] + eligibility_object.eligible_races
         eligibility_object = selectclass.IsEligible()
         eligibility_object.eligible(maximums)
-        if self.bulk_attributes["race"] == "ANY":
+        if self.config.bulk_race == "ANY":
             option_classes = ["ANY"] + eligibility_object.eligible_classes
         else:
-            eligibility_object.filtered_eligibility(maximums, self.bulk_attributes["race"])
+            eligibility_object.filtered_eligibility(maximums, self.config.bulk_race)
             option_classes = ["ANY"] + eligibility_object.eligible_classes
         option_samplesizes = [125, 250, 500, 1000, 2000, 4000, 8000, 16000]
         option_genders = ["ANY", "male", "female"]                  # we create the labels and dropdowns
         dropdown_values = [option_levels, option_races, option_classes, option_genders, option_samplesizes]
-        label_values = ["level", "race", "charclass", "gender", "samplesize"]
+        label_values = [self.config.level, self.config.bulk_race, self.config.bulk_charclass,
+                        self.config.bulk_gender, self.config.samplesize]      # current config values
         label_texts = ["Level:", "Race:", "Character Class:", "Gender:", "Sample Size:"]
         command_values = [self.bulklevelset, self.bulkraceset, self.bulkclassset, self.bulkgenderset, self.bulksample]
         for order, (dropdown, label, text, command) in \
                 enumerate(zip(dropdown_values, label_values, label_texts, command_values), 1):
             self.method_label = tk.Label(master=self.selection_body, justify="right", text=text)
             self.method_label.grid(row=order * 2 - 1, column=1, columnspan=3, sticky='nse')
-            self.tk_variable = tk.StringVar(self.selection_body, str(self.bulk_attributes[label]))
+            self.tk_variable = tk.StringVar(self.selection_body, str(label))
             class_dropdown = tk.OptionMenu(self.selection_body, self.tk_variable, *dropdown, command=command)
             class_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
                                   activeforeground='#FFFFFF', width=24)
             class_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
             class_dropdown.grid(row=order * 2 - 1, column=4, columnspan=4, sticky='w')
-        oa_row = tk.Frame(master=self.selection_body, bg='#000000')
-        oa_row.grid(row=11, column=2, columnspan=8, sticky='sw', padx=(6, 0))
-        tk.Label(master=oa_row, text="OA frequency:", bg='#000000', fg='#FFFFFF',
-                 font=('Courier', 12), width=16, anchor='e').pack(side='left')
-        self.oa_freq_var = tk.StringVar(oa_row, str(self.bulk_attributes["oa_freq"]))
-        oa_dropdown = tk.OptionMenu(oa_row, self.oa_freq_var,
-                                    *selectclass.OA_FREQ_OPTIONS.keys(), command=self.bulkoafreqset)
-        oa_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
-                           activeforeground='#FFFFFF', relief="flat", bd=0, highlightthickness=0, padx=0)
-        oa_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
-        oa_dropdown.pack(side='left', padx=(4, 0))
-        self.dual_class_var.set(bool(self.bulk_attributes["dual_class"]))
-        dc_row = tk.Frame(master=self.selection_body, bg='#000000')
-        dc_row.grid(row=12, column=2, columnspan=8, sticky='sw', padx=(6, 0))
-        tk.Label(master=dc_row, text="auto dual-class:", bg='#000000', fg='#FFFFFF',
-                 font=('Courier', 12), width=16, anchor='e').pack(side='left')
-        tk.Checkbutton(dc_row, text="", variable=self.dual_class_var,
-                       command=self.bulkdualclassset,
-                       bg='#000000', fg='#FFFFFF', font=('Courier', 12),
-                       selectcolor='#000000', activebackground='#000000',
-                       activeforeground='#FFFFFF').pack(side='left')
+        self._generation_settings_panel(self.selection_body)\
+            .grid(row=11, column=2, rowspan=2, columnspan=8, sticky='sw', padx=(6, 0))
         self.button = tk.Button(self.selection_body, text="GENERATE UNITS", relief="flat",
                                 command=lambda: self.bulk_outcome())
         self.button.grid(row=5, column=13, columnspan=2, sticky='nsew')
         self.create_main_menu_button(self.selection_frame)
 
     def bulklevelset(self, level):
-        self.bulk_attributes["level"] = level
+        self.config.set_level(level)            # single global level (owner ruling: follows the user)
         self.bulk_maker()
 
     def bulkraceset(self, race):
-        self.bulk_attributes["race"] = race
+        self.config.set_bulk_race(race)
         self.bulk_maker()
 
     def bulkclassset(self, charclass):
-        self.bulk_attributes["charclass"] = charclass
+        self.config.set_bulk_charclass(charclass)
         self.bulk_maker()
 
     def bulkgenderset(self, gender):
-        self.bulk_attributes["gender"] = gender
+        self.config.set_bulk_gender(gender)
         self.bulk_maker()
 
     def bulksample(self, samplesize):
-        self.bulk_attributes["samplesize"] = samplesize
+        self.config.set_samplesize(samplesize)
         self.bulk_maker()
 
-    def bulkdualclassset(self):
-        self.bulk_attributes["dual_class"] = self.dual_class_var.get()
+    def set_dual_class_toggle(self):
+        self.config.dual_class_enabled = self.dual_class_var.get()
 
-    def bulkoafreqset(self, label):
-        self.bulk_attributes["oa_freq"] = label
-        selectclass.set_oa_multiplier(selectclass.OA_FREQ_OPTIONS[label])
+    def set_oa_blend(self, label):
+        self.config.set_oa_blend_label(label)   # syncs the selectclass engine value via config
+
+    def _generation_settings_panel(self, parent, include_oa=True, include_dual=True, include_level=False):
+        """Build the shared generation-settings rows bound to self.config.
+
+        include_oa    -- OA blend dropdown. Only meaningful where a fresh unit is
+                         rolled (bulk / full party / Method VI char sheet), since
+                         OA is decided at generation, not on a level-up event.
+        include_dual  -- auto dual-class checkbox. Meaningful anywhere a level-up
+                         event can fire a transition (i.e. every char sheet).
+        include_level -- single global level picker, tied to config.level via
+                         self.levelset. Used on the Method VI char sheet, which
+                         has no intermediate picker screen of its own.
+
+        Defaults (oa+dual, no level) preserve the bulk_maker / party_maker call
+        sites unchanged."""
+        panel = tk.Frame(master=parent, bg='#000000')
+        if include_oa:
+            oa_row = tk.Frame(master=panel, bg='#000000')
+            oa_row.pack(anchor='w')
+            tk.Label(master=oa_row, text=generationconfig.OA_BLEND_ROW_LABEL, bg='#000000', fg='#FFFFFF',
+                     font=('Courier', 12), width=16, anchor='e').pack(side='left')
+            self.oa_freq_var = tk.StringVar(oa_row, self.config.oa_blend_label)
+            oa_dropdown = tk.OptionMenu(oa_row, self.oa_freq_var,
+                                        *generationconfig.OA_BLEND_OPTIONS.keys(), command=self.set_oa_blend)
+            oa_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
+                               activeforeground='#FFFFFF', relief="flat", bd=0, highlightthickness=0, padx=0)
+            oa_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
+            oa_dropdown.pack(side='left', padx=(4, 0))
+        if include_dual:
+            self.dual_class_var.set(self.config.dual_class_enabled)
+            dc_row = tk.Frame(master=panel, bg='#000000')
+            dc_row.pack(anchor='w')
+            tk.Label(master=dc_row, text="auto dual-class:", bg='#000000', fg='#FFFFFF',
+                     font=('Courier', 12), width=16, anchor='e').pack(side='left')
+            tk.Checkbutton(dc_row, text="", variable=self.dual_class_var,
+                           command=self.set_dual_class_toggle,
+                           bg='#000000', fg='#FFFFFF', font=('Courier', 12),
+                           selectcolor='#000000', activebackground='#000000',
+                           activeforeground='#FFFFFF').pack(side='left')
+        if include_level:
+            lvl_row = tk.Frame(master=panel, bg='#000000')
+            lvl_row.pack(anchor='w')
+            tk.Label(master=lvl_row, text="level:", bg='#000000', fg='#FFFFFF',
+                     font=('Courier', 12), width=16, anchor='e').pack(side='left')
+            self.member_level_var = tk.StringVar(lvl_row, str(self.config.level))
+            level_dropdown = tk.OptionMenu(lvl_row, self.member_level_var,
+                                           *list(range(1, 17)), command=self.levelset)
+            level_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
+                                  activeforeground='#FFFFFF', relief="flat", bd=0, highlightthickness=0, padx=0)
+            level_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
+            level_dropdown.pack(side='left', padx=(4, 0))
+        return panel
 
     def multi_sort(self, sorted_proportions, start_end, default, proportional):
         min_sum, max_sum, keys, temp_dict, count = 0, 0, list(sorted_proportions.keys()), {}, len(sorted_proportions)
@@ -1020,7 +1045,7 @@ class CharacterInterface:
         label, result = [], []                          # labels = keys, results = values
         for key, value in sorted_proportions.items():
             label.append(str(key))
-            result.append("{:.1f}".format(100 * value / self.bulk_attributes["samplesize"]) + "%")
+            result.append("{:.1f}".format(100 * value / self.config.samplesize) + "%")
         return [result, label]
 
     @staticmethod
@@ -1046,7 +1071,7 @@ class CharacterInterface:
 
     def bulk_nav_button(self, start, count, delta, element_list, row, labels, button_label, result_sort):
         mod_midpoint = self.start_end_assigner(start, count, delta)
-        label = "{:.1f}".format(100 * labels[1] / self.bulk_attributes["samplesize"]) + "%"
+        label = "{:.1f}".format(100 * labels[1] / self.config.samplesize) + "%"
         self.label = tk.Label(master=self.frameleft, padx=0, pady=0, anchor='e', text=label, justify='right')
         self.label.grid(row=row, column=0, sticky='nsew')
         self.label = tk.Button(master=self.frameright, relief="flat", padx=8, pady=0, anchor='w', text=labels[0],
@@ -1110,19 +1135,11 @@ class CharacterInterface:
         for i in range(8):
             self.frame.grid_columnconfigure(i, weight=1, uniform="1")
         # generates character_list and properties lists
-        race = '' if self.bulk_attributes["race"] == "ANY" else self.bulk_attributes["race"]
-        gender = "random" if self.bulk_attributes["gender"] == "ANY" else self.bulk_attributes["gender"]
-        charclass = [] if self.bulk_attributes["charclass"] == "ANY" else \
-            selectclass.string_to_list(self.bulk_attributes["charclass"], "/")
-        character_list, class_list, race_list, levels, hp_values, armor_class, thac0 = [], [], [], [], [], [], []
+        class_list, race_list, levels, hp_values, armor_class, thac0 = [], [], [], [], [], []
         strength, intelligence, wisdom, dexterity, constitution, charisma, comeliness = [], [], [], [], [], [], []
         movement, age, height, weight, gender_count, start, align_list = [], [], [], [], [], time.time(), []
         psionic_values = []                                         # full psionic_strength per character
-        for element in range(int(self.bulk_attributes["samplesize"])):  # generates units...
-            classes = charclass.copy()                              # [copy() prevents downgrade-subsequent-units bug]
-            temp_char = character.Character(self.bulk_attributes["level"], race=race, gender=gender, classes=classes,
-                                            auto_dual_class=self.bulk_attributes["dual_class"])
-            character_list.append(temp_char)                        # ...and appends them to character_list
+        character_list = gameservices.generate_bulk(self.config)    # context (a) — headless service call
         # self.save_characters("bulk", character_list)              # saves the bulk volume
         for aaa in character_list:                                  # generates object property stacks
             # print(aaa.__dict__)
@@ -1190,8 +1207,8 @@ class CharacterInterface:
                 self.label = tk.Label(master=self.dub_frame, text=out_data[k]+units)
                 self.label.grid(row=j, column=k, sticky='nsew')
         # current parameters, displayed in upper left corner of frame
-        user_val = (str(len(character_list)) + " units   level: " + str(self.bulk_attributes["level"]) + "   race: " +
-                    str(self.bulk_attributes["race"]) + "   class: " + str(self.bulk_attributes["charclass"]) +
+        user_val = (str(len(character_list)) + " units   level: " + str(self.config.level) + "   race: " +
+                    str(self.config.bulk_race) + "   class: " + str(self.config.bulk_charclass) +
                     "\nruntime:  " + "{:.0f}".format(1000 * (time.time() - start)) + " ms")
         self.label = tk.Label(master=self.frame, bd=4, fg="#AAAAAA", font=('Courier', 8), text=user_val, justify='left')
         self.label.grid(row=0, column=0, columnspan=5, sticky='nw')
@@ -1212,7 +1229,7 @@ class CharacterInterface:
         self.method_label = tk.Label(master=self.selection_body, justify="left", text="Level Range")
         self.method_label.grid(row=2, column=2, columnspan=3, sticky='sw')
         options = list(range(1, 17))
-        min_var = tk.StringVar(self.selection_body, str(self.minmaxlevel['min']))
+        min_var = tk.StringVar(self.selection_body, str(self.config.min_level))
         level_dropdown = tk.OptionMenu(self.selection_body, min_var, *options, command=self.minlevelset)
         level_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
                               activeforeground='#FFFFFF')
@@ -1220,7 +1237,7 @@ class CharacterInterface:
         level_dropdown.grid(row=3, column=2, sticky='new')
         self.method_label = tk.Label(master=self.selection_body, text="to")
         self.method_label.grid(row=3, column=3, sticky='new')
-        max_var = tk.StringVar(self.selection_body, str(self.minmaxlevel['max']))
+        max_var = tk.StringVar(self.selection_body, str(self.config.max_level))
         level_dropdown = tk.OptionMenu(self.selection_body, max_var, *options, command=self.maxlevelset)
         level_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
                               activeforeground='#FFFFFF')
@@ -1231,35 +1248,12 @@ class CharacterInterface:
         self.frame.grid(row=3, column=6, columnspan=4, sticky='nsew')
         self.button = tk.Button(self.frame, text="GENERATE PARTY", relief="flat", command=lambda: self.make_party())
         self.button.pack(expand=True, fill='both')
-        oa_row = tk.Frame(master=self.selection_body, bg='#000000')
-        oa_row.grid(row=11, column=2, columnspan=8, sticky='sw')
-        tk.Label(master=oa_row, text="OA frequency:", bg='#000000', fg='#FFFFFF',
-                 font=('Courier', 12), width=16, anchor='e').pack(side='left')
-        self.oa_freq_var = tk.StringVar(oa_row, str(self.bulk_attributes["oa_freq"]))
-        oa_dropdown = tk.OptionMenu(oa_row, self.oa_freq_var,
-                                    *selectclass.OA_FREQ_OPTIONS.keys(), command=self.bulkoafreqset)
-        oa_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
-                           activeforeground='#FFFFFF', relief="flat", bd=0, highlightthickness=0, padx=0)
-        oa_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
-        oa_dropdown.pack(side='left', padx=(4, 0))
-        self.dual_class_var.set(bool(self.bulk_attributes["dual_class"]))
-        dc_row = tk.Frame(master=self.selection_body, bg='#000000')
-        dc_row.grid(row=12, column=2, columnspan=8, sticky='sw')
-        tk.Label(master=dc_row, text="auto dual-class:", bg='#000000', fg='#FFFFFF',
-                 font=('Courier', 12), width=16, anchor='e').pack(side='left')
-        tk.Checkbutton(dc_row, text="", variable=self.dual_class_var,
-                       command=self.bulkdualclassset,
-                       bg='#000000', fg='#FFFFFF', font=('Courier', 12),
-                       selectcolor='#000000', activebackground='#000000',
-                       activeforeground='#FFFFFF').pack(side='left')
+        self._generation_settings_panel(self.selection_body)\
+            .grid(row=11, column=2, rowspan=2, columnspan=8, sticky='sw')
         self.create_main_menu_button(self.selection_frame)
 
     def make_party(self):
-        self.party.clear()                      # clears existing party, but why are we dropping level = 1?
-        for unit in range(8):                   # generates fully-random party
-            level = random.randrange(self.minmaxlevel['min'], self.minmaxlevel['max'] + 1)
-            self.party.add_member(character.Character(level, event_bus=self.event_bus,
-                                                      auto_dual_class=self.bulk_attributes["dual_class"]))
+        gameservices.generate_party(self.config, self.party, self.event_bus)    # context (b) — headless service call
         for butt_name, row_loc, command_def in zip(["REROLL", "VIEW PARTY", "PROCEED TO\nCHARACTER SHEET"], [3, 7, 5],
                                                    [self.make_party, self.party_frame_popup, self.startframe_close]):
             self.frame = tk.Frame(self.selection_body)
@@ -1298,16 +1292,12 @@ class CharacterInterface:
         canvas_widget.pack(fill='both')
 
     def minlevelset(self, level):
-        self.minmaxlevel["min"] = level
-        if self.minmaxlevel["max"] < self.minmaxlevel["min"]:
-            self.minmaxlevel["max"] = self.minmaxlevel["min"]
+        self.config.set_min_level(level)        # clamp logic lives in GenerationConfig
         self.selectionframe_methodvi()
         self.party_maker()
 
     def maxlevelset(self, level):
-        self.minmaxlevel["max"] = level
-        if self.minmaxlevel["min"] > self.minmaxlevel["max"]:
-            self.minmaxlevel["min"] = self.minmaxlevel["max"]
+        self.config.set_max_level(level)
         self.selectionframe_methodvi()
         self.party_maker()
 
@@ -1452,13 +1442,9 @@ class CharacterInterface:
 
     def charsheet_transition(self, charrace, charclass, attribs):
         self.display_text[0] = ''
-        formatted_atts = attributes.apply_race_modifiers(charrace, attribs)     # applies racial modifier and formats
-        # print("charsheet_transition pre-list format:", charclass)
-        class_list = selectclass.string_to_list(charclass, '/')
-        self.selected_character = character.Character(level=self.level, race=charrace, classes=class_list,
-                                                      attrib_list=formatted_atts, gender=self.gender,
-                                                      event_bus=self.event_bus)
-        # print("charsheet_transition class format:", class_list)
+        self.selected_character = gameservices.generate_character(       # Methods I-V finalization —
+            self.config, event_bus=self.event_bus, race=charrace,        # racial modifiers + class split
+            charclass=charclass, attribs=attribs)                        # happen in the service
         self.selection_frame.destroy()
         self.attributes_frame.destroy()
         self.nonmember_buttons()                                                # activates character sheet hotkeys
@@ -1480,13 +1466,13 @@ class CharacterInterface:
             self.reroll_header.grid(row=0, column=0, columnspan=2, sticky='nsew')
         self.method_label = tk.Label(master=self.header_control_frame, text='Gender:', justify="left")
         self.gender_select = tk.Button(master=self.header_control_frame, relief="ridge", justify="left", width=7,
-                                       text=str(self.gender), command=lambda: self.select_gender(), bd=4)
+                                       text=str(self.config.gender), command=lambda: self.select_gender(), bd=4)
         self.method_label.grid(row=1, column=0, sticky='nsew')
         self.gender_select.grid(row=1, column=1, sticky='nsew')
         self.method_label = tk.Label(master=self.header_control_frame, text=' Level:', justify="left")
         self.method_label.grid(row=2, column=0, sticky='nsew')
         options = list(range(1, 17))
-        self.tk_variable = tk.StringVar(self.header_control_frame, str(self.level))
+        self.tk_variable = tk.StringVar(self.header_control_frame, str(self.config.level))
         level_dropdown = tk.OptionMenu(self.header_control_frame, self.tk_variable, *options, command=self.levelset)
         level_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
                               activeforeground='#FFFFFF')
@@ -1495,32 +1481,9 @@ class CharacterInterface:
         self.button = tk.Button(master=self.header_control_frame, relief="ridge", justify="left", bd=4,
                                 text="view party", command=lambda: self.party_frame_popup(top_button=True))
         self.button.grid(row=3, column=0, columnspan=2, sticky='nsew')
-        # The following instantiates the dual-class and OA probabilities in the chargen transition panels
-        #
-        # self.settings_panel = tk.Frame(master=self.header_control_frame, bd=2, relief="flat")
-        # self.settings_panel.grid(row=4, column=0, columnspan=2, rowspan=2, sticky='nsew')
-        # self.settings_panel.grid_columnconfigure(0, weight=1, uniform="1")
-        # for r in range(3):                          # 3 rows: dual classing, OA frequency, UA toggle (future)
-        #     self.settings_panel.grid_rowconfigure(r, weight=1, uniform="1")
-        # self.dual_class_var.set(self.bulk_attributes["dual_class"])
-        # tk.Checkbutton(self.settings_panel, text="auto dual-class",
-        #                variable=self.dual_class_var,
-        #                command=self.bulkdualclassset,
-        #                bg='#000000', fg='#FFFFFF', font=('Courier', 12),
-        #                selectcolor='#000000', activebackground='#000000',
-        #                activeforeground='#FFFFFF').grid(row=0, column=0, sticky='w')
-        # oa_inner = tk.Frame(master=self.settings_panel)
-        # oa_inner.grid(row=1, column=0, sticky='nsew')
-        # oa_inner.grid_columnconfigure(0, weight=1, uniform="1")
-        # oa_inner.grid_columnconfigure(1, weight=2, uniform="1")
-        # tk.Label(master=oa_inner, text="OA:", anchor='e').grid(row=0, column=0, sticky='nse')
-        # self.oa_freq_var = tk.StringVar(oa_inner, self.bulk_attributes["oa_freq"])
-        # oa_dd = tk.OptionMenu(oa_inner, self.oa_freq_var,
-        #                       *selectclass.OA_FREQ_OPTIONS.keys(), command=self.bulkoafreqset)
-        # oa_dd.config(bg='#000000', fg='#FFFFFF', font=('Courier', 10), activebackground='#000000',
-        #              activeforeground='#FFFFFF', width=16)
-        # oa_dd["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 10))
-        # oa_dd.grid(row=0, column=1, sticky='w')
+        # (The commented settings_panel block formerly here is resolved: the
+        # pickers are config-bound via _generation_settings_panel() and live
+        # on the Method VI character sheet, bulk, and full-party screens.)
 
     def party_frame_popup(self, top_button=False):
         self.temp_frame = tk.Frame(master=self.master, bd=4)
@@ -1673,29 +1636,21 @@ class CharacterInterface:
             confirm = self.confirmation_box(self.save_frame, f"Do you want to overwrite the existing save in {name}?")
             if not confirm:
                 return
-        save_file = PickleHandler(base_directory=location)              # establishes the where (root/party)
-        save_file.save_party(self.party.members, name)                  # saves file
+        gameservices.save_party(self.party, name, location=location)
         self.close_save_screen()
 
     def load_characters(self, location, name):  # self.load_characters("party", "Slot 1")
-        save_file = PickleHandler(base_directory=location)
-        members = save_file.load_party(name)
-        self.party.clear()
-        for member in members:
-            member.event_bus = self.event_bus   # re-inject event bus stripped at save time
-            self.party.add_member(member)
+        gameservices.load_party(self.party, name, self.event_bus, location=location)   # bus re-injection in service
         self.close_save_screen()
 
     def show_files(self, location):         # to update save.file_list, it's self.show_files("party")
-        save_file = PickleHandler(base_directory=location)
-        self.file_dict = save_file.list_files()     # actually a dict
+        self.file_dict = gameservices.list_saves(location=location)     # actually a dict
 
     def delete_characters(self, location, name):    # self.load_characters("party", "Slot 1")
         confirm = self.confirmation_box(self.save_frame, f"Do you want to delete the existing save in {name}?")
         if not confirm:
             return
-        save_file = PickleHandler(base_directory=location)
-        save_file.delete_party(name)
+        gameservices.delete_save(name, location=location)
         self.close_save_screen()
 
     def save_load_screen(self, action):
@@ -1760,20 +1715,21 @@ class CharacterInterface:
             self.button.grid(row=x+1, column=1, sticky='nsew')
 
     def genderset(self, selection):
-        self.gender = selection          # self.gender_select.config(text=self.gender)
+        self.config.gender = selection
         self.header_control_frame.destroy()     # False argument simply means no reroll for Method V
         self.header_controls(self.make_another_character != self.methodv_header)
 
     def levelset(self, level):
-        self.level = level
+        self.config.set_level(level)
 
 # character.Character(level=5, race="Halfling", classes=['Fighter', 'Thief'],
 #                     attrib_list=[{'Str': 14, 'Int': 13, 'Wis': 9, 'Dex': 15, 'Con': 18, 'Cha': 11, 'Com': 4},
 #                                  {'Str': 0, 'Int': 0, 'Wis': 0, 'Dex': 0, 'Con': 0, 'Cha': 0, 'Com': 0}])
 
 
-root = tk.Tk()
-my_gui = CharacterInterface(root)
-# screen_width = root.winfo_screenwidth()
-# print("screen width", screen_width)
-root.mainloop()
+if __name__ == '__main__':                  # guard: module must be importable without launching the UI
+    root = tk.Tk()
+    my_gui = CharacterInterface(root)
+    # screen_width = root.winfo_screenwidth()
+    # print("screen width", screen_width)
+    root.mainloop()

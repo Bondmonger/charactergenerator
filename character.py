@@ -18,6 +18,7 @@ class CharacterEventType(Enum):                         # events emitted by Char
     CHARACTER_RENAMED, XP_AWARDED, LEVEL_CHANGED = "character_renamed", "xp_awarded", "level_changed"
     ATTRIBUTE_CHANGED, AGE_CHANGED, CHARACTER_TRANSFORMED = "attribute_changed", "age_changed", "character_transformed"
     PSIONIC_CHANGED = "psionic_changed"                 # emitted when psionic_strength changes
+    DUAL_CLASS_ELIGIBLE = "dual_class_eligible"         # emitted on level-up when interactive dual-class options exist
 
 
 def roll(b):  # rolls a single die of "b" sides
@@ -33,11 +34,13 @@ class Character:
         self.intended_class = None                      # 'Bard' for bard-track chars only; else None
         self.character_name = ''
         # print("classes: ", classes)
-        _designated_bard = (list(classes) == ['Bard'])     # captured before anything mutates classes
+        if len(classes) == 0:         # if everything is empty, roll class first so rolled Bards are intercepted too
+            race = race if len(race) > 0 else selectclass.random_race()
+            classes = selectclass.random_class(race)
+        _designated_bard = (list(classes) == ['Bard'])  # captured before anything mutates classes
         if _designated_bard:
-            # Bard is not in the race/class CSV — must be Human or Half-elf.
-            # Use the Fighter weighted race distribution, filtered to eligible races,
-            # so the Human/Half-elf ratio reflects the same proportions as bulk_maker.
+            # Bard is not in the race/class CSV — must be Human or Half-elf. Use the Fighter weighted race distribution,
+            # filtered to eligible races, so that Human/Half-elf ratio reflects the same proportions as bulk_maker.
             if len(race) > 0:
                 self.race = race
             else:
@@ -51,11 +54,11 @@ class Character:
             self.race = selectclass.race_from_class(classes) if len(race) == 0 else race            # 'Gray Elf'
             self.classes = selectclass.random_class(self.race) if len(classes) == 0 else list(classes)  # ['Fighter', 'Thief']
         intended_classes = self.classes[:]          # snapshot before methodvi can mutate self.classes via _demotion
-        self.alignment = self.calculate_alignment()
+        self.alignment = self.calculate_alignment(['Bard'] if _designated_bard else None)
         # Designated bards: roll attributes against Bard minimums (Str15 Int12 Wis15 Dex15 Con10 Cha15).
         # self.classes is already ['Fighter'] but methodvi must see ['Bard'] to target the right minimums.
         methodvi_classes = ['Bard'] if _designated_bard else self.classes
-        print("race: ", self.race, "   classes: ", self.classes, "   methodvi_classes: ", methodvi_classes)
+        # print("race: ", self.race, "   classes: ", self.classes, "   methodvi_classes: ", methodvi_classes)  # noisy but convenient — restore when needed
         self.attributes = attributes.methodvi(self.race, methodvi_classes) if len(attrib_list) == 0 else attrib_list
         self.excess, self.attributes = self.attributes.pop(1), self.attributes[0]   # excess = same format as attributes
         self.gender = heightweight.random_gender() if gender == "random" else gender            # female
@@ -141,6 +144,14 @@ class Character:
             if message:
                 self.event_bus.emit(CharacterEventType.LEVEL_CHANGED, {
                     'character': self, 'name': self.character_name, 'message': message, 'level': self.level})
+                # Phase 4 decision pattern: eligibility is announced as an event;
+                # the choice arrives later as a separate choose_dual_class()
+                # command (services layer / future WebSocket message).
+                options = self.interactive_dual_class_options()
+                if options:
+                    self.event_bus.emit(CharacterEventType.DUAL_CLASS_ELIGIBLE, {
+                        'character': self, 'name': self.character_name,
+                        'options': options, 'level': self.level})
         return message
 
     def _flatten(self) -> int:      # wrapper preventing multiclass HP halving (for dual-class characters)
@@ -374,6 +385,45 @@ class Character:
     # Dual-class helpers
     # ------------------------------------------------------------------
 
+    def interactive_dual_class_options(self) -> list:
+        """Return valid interactive dual-class destinations, or [] if none.
+
+        Relocated from the UI layer (_dual_class_eligible_ui +
+        initiate_dual_class_ui option assembly).  An empty list means the
+        character is not currently eligible; a non-empty list doubles as
+        the eligibility predicate and the picker contents.
+
+        Bard stage 2→3: Thief|Fighter with intended_class='Bard', Thief
+        level 5–8, Bard minimums met → ['Bard'].
+        Standard + bard stage 1→2: single class, level >= 2 → CSV-driven
+        destinations, plus 'Bard' when bard_track_eligible() (which itself
+        gates race, alignment, minimums, and the Fighter 5–7 window).
+        """
+        lvl = int(max(self.level))
+        # ---- Bard stage 2→3: Thief|Fighter → Bard -----------------------------
+        if (self.intended_class == 'Bard'
+                and self.dual_class is not None
+                and 'fighter_level' not in self.dual_class
+                and 'Thief' in self.classes
+                and 5 <= lvl <= 8
+                and selectclass.bard_eligible(self.attributes)):
+            return ['Bard']
+            # ---- Path (a) stage 1→2: committed Fighter is offered only Bard -------
+        if self.intended_class == 'Bard' and self.dual_class is None:
+            if selectclass.bard_track_eligible(
+                    self.classes[0], self.attributes, self.alignment, self.race, lvl):
+                return ['Bard']
+            return []  # outside Fighter 5–7, or eligibility lost: no other options
+        # ---- Standard + bard stage 1→2 ----------------------------------------
+        if self.dual_class is not None or len(self.classes) != 1 or lvl < 2:
+            return []
+        options = selectclass.dual_class_options(
+            self.classes[0], self.attributes, self.alignment, self.race)
+        if selectclass.bard_track_eligible(
+                self.classes[0], self.attributes, self.alignment, self.race, lvl):
+            options = options + ['Bard']
+        return options
+
     def _apply_auto_dual_class(self, final_level: int, total_xp: int) -> None:     # probability for generated NPCs to be dual-class
         if len(self.classes) != 1:                                  # only fires for single-class units
             return
@@ -381,48 +431,39 @@ class Character:
         original_class = self.classes[0]
         is_bard_track = (self.intended_class == 'Bard')
 
-        # ---- Determine valid transition window and per-level probability -------
-        # Bard-track windows are strict: Fighter 5–7, Thief 5–8.
-        # Bard-track probabilities are hardcoded: 60% per Fighter level (93.6%
-        # combined), 50% per Thief level (93.8% combined), giving ~87.8% overall.
-        # Standard dual-class: any level >= 2, probability from dualprobs CSV.
-        if is_bard_track and original_class == 'Fighter':
-            window = range(5, 8)        # levels 5, 6, 7
-            per_level_prob = 0.60
-        elif is_bard_track and original_class == 'Thief':
-            window = range(5, 9)        # levels 5, 6, 7, 8
-            per_level_prob = 0.50
-        else:
-            window = range(2, final_level + 1)
-            per_level_prob = None       # use dual_class_transition_prob() from CSV
-
-        transition_level = None
-        for lvl in range(1, final_level + 1):
-            if lvl not in window:
+        # ---- Walk Fighter levels 2..final_level; first transition to fire wins ------
+        # Path (a) (intended_class='Bard' at creation): Bard track only, Fighter 5–7 at
+        #   60/60/100; a failed Bard-minimums check at the firing level leaves a Fighter.
+        # Path (b) / standard: (1) normal check at the dualprobs rate, drawing from the
+        #   normal options (Bard never among them); if it fails, (2) a separate Bard check
+        #   at Fighter 5–7 (60/60/100) when bard_track_eligible() passes.
+        # 100% at the window's last level means the track always fires there if the XP
+        # budget reaches it; a budget that stops short of the window never fires.
+        normal = [] if is_bard_track else sc.dual_class_options(original_class, self.attributes, self.alignment,
+                                                                self.race)
+        transition_level, destination = None, None
+        for lvl in range(2, final_level + 1):
+            bard_prob = 1.0 if lvl == 7 else 0.60
+            if is_bard_track:  # path (a): committed
+                if 5 <= lvl <= 7 and random.random() < bard_prob:
+                    transition_level = lvl
+                    destination = 'Thief' if sc.bard_eligible(self.attributes) else None
+                    break
                 continue
-            if per_level_prob is not None:
-                # Bard track: last level in window is always a guaranteed transition if eligible
-                prob = 1.0 if lvl == window[-1] else per_level_prob
-            else:
-                prob = sc.dual_class_transition_prob(original_class, lvl)
-            if prob > 0 and random.random() < prob:
-                transition_level = lvl
+            prob = sc.dual_class_transition_prob(original_class, lvl)
+            if normal and prob > 0 and random.random() < prob:  # (1) normal check: closes Bard path
+                transition_level, destination = lvl, random.choice(normal)
                 break
-
-        if transition_level is None:
+            if (sc.bard_track_eligible(original_class, self.attributes, self.alignment, self.race, lvl)
+                    and random.random() < bard_prob):  # (2) separate Bard check (path b)
+                transition_level, destination = lvl, 'Thief'
+                self.intended_class, is_bard_track = 'Bard', True
+                break
+        if destination is None:
             return
-
-        # ---- For bard track: destination is always Thief (stage 1→2) ---------
-        if is_bard_track:
-            options = ['Thief'] if sc.bard_eligible(self.attributes) else []
-        else:
-            options = sc.dual_class_options(
-                original_class, self.attributes, self.alignment, self.race)
-        if not options:
-            return
-        destination = random.choice(options)
         self.level = [transition_level]                             # captures unit state ahead of HP history freeze
-        self.hp_history = hitpoints.generate_hp([original_class], [transition_level], self.attributes['Con'])
+        self.hp_history = (
+            hitpoints.generate_hp([original_class], [transition_level], self.attributes['Con']))
         attrs_list = list(self.attributes.values())
         orig_bonus = generatecharacter.bonus_check(original_class, attrs_list)
         dest_bonus = generatecharacter.bonus_check(destination, attrs_list)
@@ -498,6 +539,15 @@ class Character:
         self.hp = self._flatten()
 
     def initiate_dual_class(self, destination: str, starting_xp: int = 1) -> None:
+        # ---- Bard-track entry intercept (stage 1 → 2) -------------------------
+        # Bard is a career path, not a base class: choosing 'Bard' from a
+        # single-class state means "enter the bard track," which is
+        # intended_class = 'Bard' with an actual destination of Thief.
+        # (Relocated from the UI layer — this translation is a domain rule,
+        # mirroring the NPC-side interception in selectclass.)
+        if destination == 'Bard' and self.dual_class is None:
+            self.intended_class = 'Bard'
+            destination = 'Thief'
         # Bard second transition fires when post-crossover (two classes); all others require one class.
         is_bard_second = (destination == 'Bard'
                           and self.intended_class == 'Bard'
@@ -518,15 +568,10 @@ class Character:
             con_list      = self.hp_history[-1]                        # [thief_con, fighter_con]
             thief_con     = con_list[0]
             fighter_con   = con_list[1]
-            self.dual_class = {
-                'original':       'Thief',
-                'destination':    'Bard',
-                'original_level': thief_level,
-                'original_hp':    [thief_rolls, fighter_rolls, [thief_con, fighter_con]],
-                'fighter_level':  fighter_level,
-                'intended_class': 'Bard',
-                'frozen_xp':      self.xp,
-            }
+            self.dual_class = {'original': 'Thief', 'destination': 'Bard', 'original_level': thief_level,
+                               'original_hp': [thief_rolls, fighter_rolls, [thief_con, fighter_con]],
+                               'fighter_level': fighter_level, 'intended_class': 'Bard', 'frozen_xp': self.xp,
+                               'fighter_frozen_xp': self.dual_class['frozen_xp']}  # locks Fighter XP, for Bard 1 drains
             # Bard starts at level 1; first roll is always 0 (accrual begins at 2nd level)
             self.xp, self.classes, self.level = starting_xp, ['Bard'], [1]
             self.hp_history = [
@@ -585,29 +630,24 @@ class Character:
         # Stage-3 Bard: revert to post-crossover Thief|Fighter, not bare Thief.
         # original_hp = [thief_rolls, fighter_rolls, [thief_con, fighter_con]]
         if 'fighter_level' in self.dual_class:
-            thief_level   = self.dual_class['original_level']
-            fighter_level = self.dual_class['fighter_level']
-            thief_rolls   = self.dual_class['original_hp'][0]
-            fighter_rolls = self.dual_class['original_hp'][1]
-            frozen_con    = self.dual_class['original_hp'][2]       # [thief_con, fighter_con]
-            self.classes  = ['Thief', 'Fighter']
-            self.level    = [thief_level, fighter_level]
-            self.hp_history = [thief_rolls, fighter_rolls, frozen_con]
-            self.xp       = self.dual_class['frozen_xp']
-            # Reconstruct the Thief|Fighter dual_class dict so post-crossover
-            # state is fully coherent (Fighter was the original at stage 1).
-            self.dual_class = {
-                'original':       'Fighter',
-                'destination':    'Thief',
-                'original_level': fighter_level,
-                'original_hp':    [fighter_rolls[:], [frozen_con[1]]],
-                'frozen_xp':      self.dual_class['frozen_xp'],
-            }
+            thief_level, fighter_level, thief_rolls, fighter_rolls, frozen_con = (
+                self.dual_class['original_level'], self.dual_class['fighter_level'], self.dual_class['original_hp'][0],
+                self.dual_class['original_hp'][1], self.dual_class['original_hp'][2])       # [thief_con, fighter_con]
+            self.classes, self.level, self.hp_history, self.xp = (
+                ['Thief', 'Fighter'], [thief_level, fighter_level], [thief_rolls, fighter_rolls, frozen_con],
+                self.dual_class['frozen_xp'])
+            fighter_xp = self.dual_class.get('fighter_frozen_xp')
+            if fighter_xp is None:  # Bards saved before this key existed:
+                fighter_xp = int(generatecharacter.return_xp('Fighter')[fighter_level - 1])  # Fighter floor
+            # reconstructs Thief|Fighter dual_class dict so post-crossover state retains Fighter as stage 1
+            self.dual_class = {'original': 'Fighter', 'destination': 'Thief', 'original_level': fighter_level,
+                               'original_hp': [fighter_rolls[:], [frozen_con[1]]], 'frozen_xp': fighter_xp}
             self.hp = self._flatten()
             self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
             self.display_level = generatecharacter.display_level(self.level, self.dual_class)
-            next_level_raw = generatecharacter.generate_level(
-                self.attributes, self.classes, self.race, self.xp, self.excess).pop('next_level')
+            next_level_raw = generatecharacter.generate_level(  # active class only: passing both
+                self.attributes, [self.classes[0]], self.race,  # classes would price XP as a
+                self.xp, self.excess).pop('next_level')  # Fighter/Thief multiclass
             self.next_level = [int(next_level_raw[0]), next_level_raw[1]]
             return '{} reverts to Thief {}|Fighter {}'.format(
                 self.character_name, thief_level, fighter_level)
@@ -831,8 +871,9 @@ class Character:
     def __setstate__(self, state):                   # restore from pickle; event_bus left None — caller re-injects
         self.__dict__.update(state)
 
-    def calculate_alignment(self):
-        result = datalocus.race_class_alignment(self.race, tuple(self.classes))
+    def calculate_alignment(self, classes=None):    # classes override: designated Bards roll as Bard
+        classes = self.classes if classes is None else classes
+        result = datalocus.race_class_alignment(self.race, tuple(classes))
         alignment = charalign.get_random_weighted_alignment(result[0], result[1])
         return alignment
 

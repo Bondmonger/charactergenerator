@@ -134,6 +134,7 @@ def display_level(levels, dual_class=None):
 #   COMPLETE [Bard eligibility and implementation]
 #   COMPLETE [on/off toggle for OA/UA and frequency slider for OA]
 #   COMPLETE [psionic eligibility / calculate psionic strength]
+#   COMPLETE [ test the new "headless" code]
 # 6) figure out storage/equipment fields
 #   a)	csv all armor
 #   b)  csv all weapons

@@ -1591,10 +1591,9 @@ class TestBardTrack(unittest.TestCase):
             classes=['Fighter'],
             attrib_list=copy.deepcopy(self._BARD_ATTRS),
         )
-        if level != 5:
-            xp_floor = int(gc.return_xp('Fighter')[level - 1])
-            c.xp = xp_floor
-            c.level = [level]
+        xp_floor = int(gc.return_xp('Fighter')[level - 1])   # force unconditionally:
+        c.xp = xp_floor                                      # budget-5 builds resolve at
+        c.level = [level]                                    # level 4 ~6% of the time
         c.alignment = 'Neutral Good'
         c.intended_class = 'Bard'
         return c
@@ -2071,6 +2070,606 @@ class TestPsionics(unittest.TestCase):
         self.assertNotIn(CharacterEventType.PSIONIC_CHANGED, bus.types())
         c.change_attribute('Dex', +1)
         self.assertNotIn(CharacterEventType.PSIONIC_CHANGED, bus.types())
+
+
+# ===========================================================================
+# GENERATION CONFIG (Phase 2 — headless refactor)
+# ===========================================================================
+
+class TestGenerationConfig(unittest.TestCase):
+    """GenerationConfig owns all generation knobs headlessly and keeps the
+    selectclass OA engine value in sync through the sanctioned setter."""
+
+    def setUp(self):
+        import generationconfig
+        import selectclass
+        self.gc_module = generationconfig
+        self.sc = selectclass
+        self.config = generationconfig.GenerationConfig()
+
+    def tearDown(self):
+        # Restore the engine default so OA state never bleeds between tests
+        self.sc.set_oa_multiplier(39.0)
+
+    def test_defaults(self):
+        """Fresh config mirrors the historical widget defaults."""
+        c = self.config
+        self.assertEqual(c.level, 1)
+        self.assertEqual(c.gender, "random")
+        self.assertEqual((c.min_level, c.max_level), (1, 1))
+        self.assertTrue(c.dual_class_enabled)
+        self.assertEqual(c.bulk_race, "ANY")
+        self.assertEqual(c.bulk_charclass, "ANY")
+        self.assertEqual(c.bulk_gender, "ANY")
+        self.assertEqual(c.samplesize, 1000)
+        self.assertEqual(c.oa_frequency, 39.0)
+        self.assertEqual(c.oa_blend_label, "2.5% (default)")
+
+    def test_min_level_clamps_max_upward(self):
+        """Raising min above max drags max with it (minlevelset behavior)."""
+        self.config.set_max_level(4)
+        self.config.set_min_level(9)
+        self.assertEqual((self.config.min_level, self.config.max_level), (9, 9))
+
+    def test_max_level_clamps_min_downward(self):
+        """Lowering max below min drags min with it (maxlevelset behavior)."""
+        self.config.set_min_level(7)
+        self.config.set_max_level(3)
+        self.assertEqual((self.config.min_level, self.config.max_level), (3, 3))
+
+    def test_oa_label_setter_syncs_engine(self):
+        """Setting by label updates both the config mirror and the
+        selectclass module global via set_oa_multiplier()."""
+        self.config.set_oa_blend_label("50%")
+        self.assertEqual(self.config.oa_frequency, 1.0)
+        self.assertEqual(self.sc._oa_multiplier, 1.0)
+
+    def test_oa_value_setter_syncs_engine(self):
+        self.config.set_oa_frequency(9.0)
+        self.assertEqual(self.sc._oa_multiplier, 9.0)
+        self.assertEqual(self.config.oa_blend_label, "10%")
+
+    def test_oa_unknown_label_raises(self):
+        with self.assertRaises(ValueError):
+            self.config.set_oa_blend_label("42%")
+
+    def test_oa_label_table_order_and_endpoints(self):
+        """Pending label fix: endpoints are plain 0% / 100%, ordered
+        0% first and 100% last, middle options untouched."""
+        labels = list(self.gc_module.OA_BLEND_OPTIONS.keys())
+        self.assertEqual(labels[0], "0%")
+        self.assertEqual(labels[-1], "100%")
+        self.assertEqual(self.gc_module.OA_BLEND_OPTIONS["0%"], float('inf'))
+        self.assertEqual(self.gc_module.OA_BLEND_OPTIONS["100%"], 0.0)
+        self.assertIn("2.5% (default)", labels)
+        self.assertEqual(self.gc_module.OA_BLEND_ROW_LABEL, "OA blend:")
+
+    def test_resolved_bulk_sentinels(self):
+        """ANY-sentinel translation matches the logic previously inlined in
+        bulk_outcome(): race '' / gender 'random' / classes []."""
+        c = self.config
+        self.assertEqual(c.resolved_bulk_race, '')
+        self.assertEqual(c.resolved_bulk_gender, "random")
+        self.assertEqual(c.resolved_bulk_classes, [])
+        c.set_bulk_race("Dwarf")
+        c.set_bulk_gender("female")
+        c.set_bulk_charclass("Fighter/Thief")
+        self.assertEqual(c.resolved_bulk_race, "Dwarf")
+        self.assertEqual(c.resolved_bulk_gender, "female")
+        self.assertEqual(c.resolved_bulk_classes, ["Fighter", "Thief"])
+
+    def test_config_is_headless(self):
+        """generationconfig must contain no tkinter import statements.
+        Inspects the AST rather than grepping source, so docstrings and
+        comments mentioning tkinter don't trip it.  This is the template
+        for the Phase 6 domain-wide headlessness test."""
+        import ast
+        source_path = os.path.join(PROJECT_ROOT, 'generationconfig.py')
+        with open(source_path) as fh:
+            tree = ast.parse(fh.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertNotEqual(alias.name.split('.')[0], 'tkinter')
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual((node.module or '').split('.')[0], 'tkinter')
+
+
+# ===========================================================================
+# SERVICE LAYER + DOMAIN RELOCATIONS (Phases 3-4 — headless refactor)
+# ===========================================================================
+
+def make_bard_capable_fighter(level=5, event_bus=None):
+    """Deterministic Human Fighter meeting all Bard minimums
+    (Str 15, Int 12, Wis 15, Dex 15, Con 10, Cha 15), alignment pinned to
+    'Neutral' (a valid bard-track alignment, expanded form per standing
+    rule)."""
+    from character import Character
+    attrib_list = [
+        {'Str': 16, 'Int': 13, 'Wis': 15, 'Dex': 15, 'Con': 14, 'Cha': 16, 'Com': 10, 'Exc': 0},
+        {'Str': 0,  'Int': 0,  'Wis': 0,  'Dex': 0,  'Con': 0,  'Cha': 0,  'Com': 0,  'Exc': 0},
+    ]
+    import generatecharacter as gc
+    ch = Character(level=5, race='Human', gender='male', classes=['Fighter'],
+                   attrib_list=attrib_list, event_bus=event_bus)
+    ch.xp = int(gc.return_xp('Fighter')[level - 1])      # force unconditionally —
+    ch.level = [level]                                   # generate_level scatter can
+    ch.alignment = 'Neutral'                             # land a level low
+    return ch
+
+
+class TestBardInterceptInDomain(unittest.TestCase):
+    """The bard-track picker translation ('Bard' from a single-class state
+    -> intended_class='Bard', destination Thief) now lives inside
+    Character.initiate_dual_class(), not the UI layer."""
+
+    def test_bard_from_single_class_enters_track_as_thief(self):
+        ch = make_bard_capable_fighter(level=5)
+        ch.initiate_dual_class('Bard')
+        self.assertEqual(ch.intended_class, 'Bard')
+        self.assertIsNotNone(ch.dual_class)
+        self.assertEqual(ch.dual_class['original'], 'Fighter')
+        self.assertEqual(ch.dual_class['destination'], 'Thief')
+        self.assertEqual(ch.classes, ['Thief'])
+
+    def test_bard_from_stage_two_is_real_bard_transition(self):
+        """'Bard' with dual_class already set must NOT re-intercept — it is
+        the genuine Thief -> Bard stage 2->3 transition."""
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        gameservices.choose_dual_class(ch, 'Bard')          # stage 1->2
+        # Climb into the Thief window one award at a time (1E RAW clamps
+        # XP to a single level gained per award)
+        for _ in range(10):
+            if int(max(ch.level)) >= 5:
+                break
+            ch.award_xp(int(ch.next_level[0]) - ch.xp + 5)
+        self.assertGreaterEqual(int(max(ch.level)), 5)
+        gameservices.choose_dual_class(ch, 'Bard')          # stage 2->3
+        self.assertEqual(ch.classes, ['Bard'])
+        self.assertEqual(ch.dual_class['original'], 'Thief')
+        self.assertEqual(ch.dual_class['destination'], 'Bard')
+        self.assertIn('fighter_level', ch.dual_class)
+
+
+class TestInteractiveDualClassOptions(unittest.TestCase):
+    """Character.interactive_dual_class_options() — the relocated UI
+    eligibility predicate.  Empty list == not eligible."""
+
+    def test_bard_capable_fighter_offers_bard(self):
+        ch = make_bard_capable_fighter(level=5)
+        self.assertIn('Bard', ch.interactive_dual_class_options())
+
+    def test_level_one_not_eligible(self):
+        ch = make_fighter(level=1)
+        self.assertEqual(ch.interactive_dual_class_options(), [])
+
+    def test_multiclass_not_eligible(self):
+        from character import Character
+        attrib_list = [
+            {'Str': 14, 'Int': 13, 'Wis': 9, 'Dex': 15, 'Con': 18, 'Cha': 11, 'Com': 4, 'Exc': 0},
+            {'Str': 0,  'Int': 0,  'Wis': 0, 'Dex': 0,  'Con': 0,  'Cha': 0,  'Com': 0, 'Exc': 0},
+        ]
+        ch = Character(level=3, race='Halfling', classes=['Fighter', 'Thief'],
+                       attrib_list=attrib_list)
+        self.assertEqual(ch.interactive_dual_class_options(), [])
+
+    def test_stage_two_below_window_not_eligible(self):
+        """Freshly transitioned bard-track Thief (level 1) sits below the
+        Thief 5-8 window and must not be offered anything."""
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        gameservices.choose_dual_class(ch, 'Bard')
+        self.assertEqual(ch.interactive_dual_class_options(), [])
+
+    def test_stage_two_in_window_offers_only_bard(self):
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        gameservices.choose_dual_class(ch, 'Bard')
+        for _ in range(10):                                 # Thief into 5-8 window
+            if int(max(ch.level)) >= 5:
+                break
+            ch.award_xp(int(ch.next_level[0]) - ch.xp + 5)
+        self.assertGreaterEqual(int(max(ch.level)), 5)
+        self.assertEqual(ch.interactive_dual_class_options(), ['Bard'])
+
+
+class TestDualClassEligibleEvent(unittest.TestCase):
+    """Phase 4 decision pattern: award_xp() announces eligibility as a
+    DUAL_CLASS_ELIGIBLE event carrying the options; the choice arrives
+    later as a separate choose_dual_class() command."""
+
+    def test_event_fires_on_level_up_into_eligibility(self):
+        from character import CharacterEventType
+        bus = StubEventBus()
+        ch = make_bard_capable_fighter(level=4, event_bus=bus)
+        ch.alignment = 'Neutral'
+        needed = int(ch.next_level[0]) - ch.xp + 10
+        ch.award_xp(needed)
+        emitted = [payload for (etype, payload) in bus.events
+                   if etype == CharacterEventType.DUAL_CLASS_ELIGIBLE]
+        self.assertTrue(emitted, "DUAL_CLASS_ELIGIBLE was not emitted")
+        self.assertIn('Bard', emitted[-1]['options'])
+
+    def test_no_event_without_level_change(self):
+        from character import CharacterEventType
+        bus = StubEventBus()
+        ch = make_bard_capable_fighter(level=5, event_bus=bus)
+        ch.award_xp(1)                                      # no level gained
+        self.assertNotIn(CharacterEventType.DUAL_CLASS_ELIGIBLE,
+                         [etype for (etype, _) in bus.events])
+
+
+class _ForcedRandom:
+    """Stand-in for gameservices.random that forces promotion rolls to
+    succeed and makes destination choice deterministic (first option)."""
+    @staticmethod
+    def random():
+        return 0.0
+
+    @staticmethod
+    def choice(seq):
+        return seq[0]
+
+    @staticmethod
+    def randrange(*args, **kwargs):
+        import random as _r
+        return _r.randrange(*args, **kwargs)
+
+
+class TestAutoPromotion(unittest.TestCase):
+    """Owner ruling: the single global toggle flags the POSSIBILITY of
+    going dual-class on eligible units during leveling.  Manual
+    choose_dual_class() is never gated by it."""
+
+    def setUp(self):
+        import generationconfig
+        self.config = generationconfig.GenerationConfig()
+
+    def _level_up(self, ch):
+        return int(ch.next_level[0]) - ch.xp + 10
+
+    def test_promotion_fires_when_enabled(self):
+        import gameservices
+        from unittest import mock
+        ch = make_bard_capable_fighter(level=4)
+        self.config.dual_class_enabled = True
+        with mock.patch.object(gameservices, 'random', _ForcedRandom):
+            message, promoted = gameservices.award_xp(
+                ch, self._level_up(ch), config=self.config)
+        self.assertTrue(message)
+        self.assertEqual(promoted, 'Bard')                  # only valid option
+        self.assertEqual(ch.intended_class, 'Bard')
+        self.assertEqual(ch.classes, ['Thief'])             # stage 1->2 applied
+
+    def test_promotion_suppressed_when_disabled(self):
+        import gameservices
+        from unittest import mock
+        ch = make_bard_capable_fighter(level=4)
+        self.config.dual_class_enabled = False
+        with mock.patch.object(gameservices, 'random', _ForcedRandom):
+            message, promoted = gameservices.award_xp(
+                ch, self._level_up(ch), config=self.config)
+        self.assertTrue(message)
+        self.assertIsNone(promoted)
+        self.assertIsNone(ch.dual_class)
+        self.assertEqual(ch.classes, ['Fighter'])
+
+    def test_manual_choice_ignores_toggle(self):
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        self.config.dual_class_enabled = False              # toggle off...
+        gameservices.choose_dual_class(ch, 'Bard')          # ...manual still works
+        self.assertIsNotNone(ch.dual_class)
+
+
+class TestServiceGeneration(unittest.TestCase):
+    """Contexts (a)/(b)/(c) reproduced headlessly through gameservices."""
+
+    def setUp(self):
+        import generationconfig
+        self.config = generationconfig.GenerationConfig()
+
+    def tearDown(self):
+        import selectclass
+        selectclass.set_oa_multiplier(39.0)
+
+    def test_generate_character_random_path(self):
+        import gameservices
+        ch = gameservices.generate_character(self.config, event_bus=None)
+        self.assertTrue(ch.classes)
+        self.assertTrue(ch.race)
+
+    def test_generate_character_selection_path(self):
+        """Methods I-V finalization: racial modifiers applied, class string
+        split, no creation-time auto dual-class."""
+        import gameservices
+        self.config.level = 3
+        attribs = [16, 12, 10, 14, 15, 11, 10]
+        ch = gameservices.generate_character(self.config, event_bus=None,
+                                             race='Hill Dwarf',
+                                             charclass='Fighter/Thief',
+                                             attribs=attribs)
+        self.assertEqual(ch.race, 'Hill Dwarf')
+        self.assertEqual(ch.classes, ['Fighter', 'Thief'])
+        self.assertIsNone(ch.dual_class)
+
+    def test_generate_bulk_honors_toggle_enabled(self):
+        """Human level-9 Fighters with the toggle on must include some
+        dual-class units (mirrors TestAutoDualClass parameters)."""
+        import gameservices
+        self.config.level = 9
+        self.config.bulk_race = 'Human'
+        self.config.bulk_charclass = 'Fighter'
+        self.config.samplesize = 40
+        self.config.dual_class_enabled = True
+        units = gameservices.generate_bulk(self.config)
+        self.assertEqual(len(units), 40)
+        self.assertTrue(any(u.dual_class is not None for u in units))
+
+    def test_generate_bulk_honors_toggle_disabled(self):
+        import gameservices
+        self.config.level = 9
+        self.config.bulk_race = 'Human'
+        self.config.bulk_charclass = 'Fighter'
+        self.config.samplesize = 15
+        self.config.dual_class_enabled = False
+        units = gameservices.generate_bulk(self.config)
+        self.assertTrue(all(u.dual_class is None for u in units))
+
+    def test_generate_bulk_respects_race_filter(self):
+        import gameservices
+        self.config.bulk_race = 'Hill Dwarf'
+        self.config.samplesize = 10
+        units = gameservices.generate_bulk(self.config)
+        self.assertTrue(all(u.race == 'Hill Dwarf' for u in units))
+
+    def test_generate_party_fills_eight_slots(self):
+        import gameservices
+        from gameevents import EventBus
+        from party import Party
+        bus = EventBus()
+        party = Party(event_bus=bus)
+        self.config.set_min_level(2)
+        self.config.set_max_level(4)
+        gameservices.generate_party(self.config, party, bus)
+        self.assertEqual(len(party), 8)
+        for member in party:
+            self.assertIs(member.event_bus, bus)
+
+
+class TestPersistenceServices(unittest.TestCase):
+    """save/load/list/delete commands — bus re-injection relocated from
+    load_characters() into the load service."""
+
+    def test_round_trip_reinjects_bus(self):
+        import gameservices
+        from gameevents import EventBus
+        from party import Party
+        with tempfile.TemporaryDirectory() as tmp:
+            bus = EventBus()
+            party = Party(event_bus=bus)
+            alice = make_fighter(level=2, event_bus=bus)
+            alice.character_name = 'Alice'
+            party.add_member(alice)
+            gameservices.save_party(party, 'Slot 1', location=tmp)
+            self.assertIn('Slot 1', gameservices.list_saves(location=tmp))
+
+            bus2 = EventBus()
+            party2 = Party(event_bus=bus2)
+            gameservices.load_party(party2, 'Slot 1', bus2, location=tmp)
+            self.assertEqual(len(party2), 1)
+            member = party2.get_member(0)
+            self.assertEqual(member.character_name, 'Alice')
+            self.assertIs(member.event_bus, bus2)
+
+            gameservices.delete_save('Slot 1', location=tmp)
+            self.assertNotIn('Slot 1', gameservices.list_saves(location=tmp))
+
+
+class TestBardDrain(unittest.TestCase):
+    """Draining a stage-3 Bard back through Thief|Fighter to Fighter.
+    Regression: the stage-3 revert priced next_level as a Fighter/Thief
+    multiclass (negative 'xp to next level'), and lost the stage-1 Fighter
+    XP so a further revert to Fighter restored the Thief XP instead."""
+
+    def _bard_via_manual_path(self):
+        """Fighter 5 -> Bard track (Thief) -> Thief 7 -> Bard 1, via the
+        same service commands the UI uses."""
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        ch.next_level = [int(ch.next_level[0]), ch.next_level[1]]
+        fighter_xp = ch.xp
+        gameservices.choose_dual_class(ch, 'Bard')          # stage 1->2
+        for _ in range(12):                                 # one level per award
+            if int(max(ch.level)) >= 7:
+                break
+            ch.award_xp(int(ch.next_level[0]) - ch.xp + 5)
+        self.assertEqual(int(max(ch.level)), 7)
+        thief_xp = ch.xp
+        gameservices.choose_dual_class(ch, 'Bard')          # stage 2->3
+        self.assertEqual(ch.classes, ['Bard'])
+        return ch, fighter_xp, thief_xp
+
+    def test_revert_from_bard_restores_thief_xp_and_levels(self):
+        ch, _, thief_xp = self._bard_via_manual_path()
+        msg = ch.drain_level()
+        self.assertIn('reverts', msg.lower())
+        self.assertEqual(ch.classes, ['Thief', 'Fighter'])
+        self.assertEqual(ch.level, [7, 5])
+        self.assertEqual(ch.xp, thief_xp)
+
+    def test_next_level_after_bard_revert_is_thief_threshold(self):
+        """next_level must be the single-class Thief 8 threshold, above
+        current XP (was a doubled multiclass Fighter threshold)."""
+        import generatecharacter as gc
+        ch, _, _ = self._bard_via_manual_path()
+        ch.drain_level()
+        expected = int(gc.next_xp(['Thief'], [7], ch.attributes)[0])
+        self.assertEqual(ch.next_level, [expected, 'Thief'])
+        self.assertGreater(ch.next_level[0], ch.xp)
+
+    def test_award_after_bard_revert_levels_thief_one_at_a_time(self):
+        ch, _, _ = self._bard_via_manual_path()
+        ch.drain_level()
+        ch.award_xp(int(ch.next_level[0]) - ch.xp + 5)
+        self.assertEqual(ch.level, [8, 5])
+        self.assertGreater(ch.next_level[0], ch.xp)
+
+    def test_full_drain_from_bard_back_to_fighter_restores_fighter_xp(self):
+        ch, fighter_xp, _ = self._bard_via_manual_path()
+        for _ in range(7):                                  # revert to T7|F5, then T7 -> T1
+            ch.drain_level()
+        msg = ch.drain_level()                              # T1 -> revert to Fighter 5
+        self.assertIn('reverts to fighter', msg.lower())
+        self.assertIsNone(ch.dual_class)
+        self.assertEqual(ch.classes, ['Fighter'])
+        self.assertEqual(ch.level, [5])
+        self.assertEqual(ch.xp, fighter_xp)
+        self.assertGreater(ch.next_level[0], ch.xp)
+
+    def test_legacy_bard_without_fighter_frozen_xp_falls_back_to_floor(self):
+        """Bards saved before 'fighter_frozen_xp' existed revert with the
+        Fighter level's XP floor rather than the Thief XP."""
+        import generatecharacter as gc
+        ch, _, _ = self._bard_via_manual_path()
+        del ch.dual_class['fighter_frozen_xp']
+        ch.drain_level()
+        self.assertEqual(ch.dual_class['frozen_xp'],
+                         int(gc.return_xp('Fighter')[4]))
+
+
+class TestDesignatedBardCreation(unittest.TestCase):
+    """Path (a) entry: rolled Bards are intercepted like requested ones,
+    and a designated Bard's alignment is rolled as a Bard's."""
+
+    def test_rolled_bard_is_intercepted(self):
+        from unittest import mock
+        import selectclass
+        from character import Character
+        with mock.patch.object(selectclass, 'random_class', return_value=['Bard']):
+            ch = Character(level=1, race='Human', gender='male')
+        self.assertEqual(ch.classes, ['Fighter'])
+        self.assertEqual(ch.intended_class, 'Bard')
+
+    def test_designated_bard_alignment_is_bard_legal(self):
+        import selectclass
+        from character import Character
+        for _ in range(40):
+            ch = Character(level=1, race='Human', gender='male', classes=['Bard'])
+            self.assertIn(ch.alignment, selectclass.BARD_TRACK_ALIGNMENTS)
+
+    def test_flagged_fighter_offered_only_bard_in_window(self):
+        ch = make_bard_capable_fighter(level=5)
+        ch.intended_class = 'Bard'
+        ch.attributes['Wis'] = 17                           # would also qualify for Cleric
+        self.assertEqual(ch.interactive_dual_class_options(), ['Bard'])
+
+    def test_flagged_fighter_offered_nothing_outside_window(self):
+        ch = make_bard_capable_fighter(level=3)
+        ch.intended_class = 'Bard'
+        ch.attributes['Wis'] = 17
+        self.assertEqual(ch.interactive_dual_class_options(), [])
+
+
+class _NeverRandom(_ForcedRandom):
+    """Stand-in for gameservices.random: every sub-100% roll fails."""
+    @staticmethod
+    def random():
+        return 0.99
+
+
+class TestBardPathB(unittest.TestCase):
+    """Path (b): an unflagged Fighter who qualifies for Bard gets the normal
+    dual-class check first, then a separate Bard check at Fighter 5-7
+    (60/60/100).  Spec: claude/bard-track-spec.md."""
+
+    def _climb(self, ch, rand, target):
+        """Level one at a time with the auto roll after each gain; stop on
+        a transition or at target level.  Returns the promoted destination."""
+        import gameservices
+        from unittest import mock
+        with mock.patch.object(gameservices, 'random', rand):
+            for _ in range(12):
+                if int(max(ch.level)) >= target:
+                    return None
+                if ch.award_xp(int(ch.next_level[0]) - ch.xp + 5):
+                    promoted = gameservices._maybe_auto_promote(ch)
+                    if promoted:
+                        return promoted
+        return None
+
+    def test_interactive_bard_guaranteed_at_fighter_7(self):
+        ch = make_bard_capable_fighter(level=4)
+        self.assertEqual(self._climb(ch, _NeverRandom, target=8), 'Bard')
+        self.assertEqual(ch.dual_class['original_level'], 7)
+        self.assertEqual(ch.intended_class, 'Bard')
+        self.assertEqual(ch.classes, ['Thief'])
+
+    def test_interactive_normal_check_runs_first_and_closes_bard_path(self):
+        from unittest import mock
+        import selectclass
+        ch = make_bard_capable_fighter(level=4)
+        with mock.patch.object(selectclass, 'dual_class_options', return_value=['Cleric']), \
+                mock.patch.object(selectclass, 'dual_class_transition_prob', return_value=0.2):
+            promoted = self._climb(ch, _ForcedRandom, target=8)
+        self.assertEqual(promoted, 'Cleric')
+        self.assertIsNone(ch.intended_class)
+        self.assertEqual(ch.interactive_dual_class_options(), [])
+
+    def test_interactive_ineligible_alignment_never_bard(self):
+        ch = make_bard_capable_fighter(level=4)
+        ch.alignment = 'Chaotic Good'
+        self.assertIsNone(self._climb(ch, _ForcedRandom, target=8))
+        self.assertIsNone(ch.intended_class)
+
+    def test_procedural_path_b_takes_bard_track(self):
+        """Bard-capable Neutral Human Fighters with no normal options and an
+        XP budget past Fighter 7 always enter the Bard track."""
+        from unittest import mock
+        from character import Character
+        attrs = {'Str': 16, 'Int': 13, 'Wis': 16, 'Dex': 16, 'Con': 14, 'Cha': 16, 'Com': 10, 'Exc': 0}
+        with mock.patch.object(Character, 'calculate_alignment', lambda self, classes=None: 'Neutral'):
+            for _ in range(20):
+                ch = Character(level=9, race='Human', gender='male', classes=['Fighter'],
+                               attrib_list=[dict(attrs), {k: 0 for k in attrs}], auto_dual_class=True)
+                self.assertEqual(ch.intended_class, 'Bard')
+                self.assertIsNotNone(ch.dual_class)                 # Thief|Fighter or Bard
+
+
+# ===========================================================================
+# DOMAIN HEADLESSNESS (Phase 6 — headless refactor)
+# ===========================================================================
+
+class TestDomainHeadlessness(unittest.TestCase):
+    """Every module except characterinterface.py must be free of tkinter
+    import statements.  AST inspection ignores docstrings/comments."""
+
+    DOMAIN_MODULES = [
+        'character.py', 'gameevents.py', 'selectclass.py',
+        'generatecharacter.py', 'datalocus.py', 'hitpoints.py',
+        'savegamestat.py', 'attributes.py', 'agevalues.py',
+        'heightweight.py', 'party.py', 'psionics.py', 'mobstatblock.py',
+        'mob_statblock_converter.py', 'charalign.py',
+        'generationconfig.py', 'gameservices.py',
+    ]
+
+    def test_no_domain_module_imports_tkinter(self):
+        import ast
+        for filename in self.DOMAIN_MODULES:
+            path = os.path.join(PROJECT_ROOT, filename)
+            with open(path) as fh:
+                tree = ast.parse(fh.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotEqual(
+                            alias.name.split('.')[0], 'tkinter',
+                            f"{filename} imports tkinter")
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(
+                        (node.module or '').split('.')[0], 'tkinter',
+                        f"{filename} imports from tkinter")
 
 
 # ===========================================================================
