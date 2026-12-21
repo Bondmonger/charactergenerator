@@ -1,6 +1,5 @@
 import random
 import pandas as pd
-import time
 import csv
 import datalocus
 from functools import lru_cache
