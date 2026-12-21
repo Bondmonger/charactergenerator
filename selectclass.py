@@ -257,11 +257,6 @@ class IsEligible:
 
 _oa_multiplier: float = 39.0    # default ≈ 2.5 %
 
-# Preset labels → multiplier values (used by the UI dropdown)
-OA_FREQ_OPTIONS = {"  0% (none)": float('inf'), "  1%": 99.0, "2.5% (default)": 39.0, " 10%": 9.0, " 50%": 1.0,
-                   "100% (OA only)": 0.0}
-
-
 def set_oa_multiplier(value: float) -> None:
     """Set the OA frequency multiplier and invalidate all dependent caches.
 
@@ -409,12 +404,13 @@ def _dual_class_attr_minimums(original: str, destination: str) -> dict:     # re
 
 
 def dual_class_eligible(original: str, destination: str, attributes: dict, alignment: str,
-                        race: str, bard_track: bool = False) -> bool:
+                        race: str) -> bool:                                 # normal dual-classing only; Bard track rules
+                                                                            # live in bard_eligible() / bard_track_eligible()
     # print(f"[DEBUG] alignment='{alignment}'")
     # print(f"[DEBUG] dest_permitted={datalocus.class_alignment_restrictions(destination)}")
     if race not in ('Human', 'Half-elf'):                                   # either Human or Half-elf
         return False
-    if race == 'Half-elf' and not bard_track:                               # ...and only Half-elf if Bard
+    if race == 'Half-elf':                                                  # Half-elves dual-class only via the Bard track
         return False
     if not datalocus.primary_attrs(original):                               # origin class must have a primary attribute
         return False
@@ -431,11 +427,6 @@ def dual_class_eligible(original: str, destination: str, attributes: dict, align
             return False
     orig_permitted = set(datalocus.class_alignment_restrictions(original))  # alignment legal for both classes
     dest_permitted = set(datalocus.class_alignment_restrictions(destination))
-    if bard_track and original == 'Fighter' and destination == 'Thief':     # bard track alignment exception:
-        # Bard-eligible alignments are any partially-neutral (LN, NG, N, NE, CN).
-        # These supersede normal Thief destination minimums for bard-track transitions.
-        dest_permitted.update({'Lawful Neutral', 'Neutral Good', 'Neutral',
-                               'Neutral Evil', 'Chaotic Neutral'})
     if alignment not in orig_permitted:
         return False
     if alignment not in dest_permitted:
@@ -468,10 +459,10 @@ def bard_track_eligible(original: str, attributes: dict, alignment: str,
 
 
 def dual_class_options(original: str, attributes: dict,     # returns all valid destination classes for a given origin
-                       alignment: str, race: str, bard_track: bool = False) -> list:
+                       alignment: str, race: str) -> list:
     # print(f"[DEBUG] dual_class_destinations('{original}')={datalocus.dual_class_destinations(original)}")
     return [dest for dest in datalocus.dual_class_destinations(original)    # empty list means no valid options
-            if dual_class_eligible(original, dest, attributes, alignment, race, bard_track)]
+            if dual_class_eligible(original, dest, attributes, alignment, race)]
 
 
 def dual_class_transition_prob(ch_class: str, level: int) -> float:     # returns NPC per-level transition probability

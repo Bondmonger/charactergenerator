@@ -177,11 +177,12 @@ def age_variables(race, ch_class):          # returns a three-item list [base_ag
 
 @lru_cache(maxsize=400)
 def minimum_sum(ch_class):                                      # accepts ('Ranger')
-    classminimums, tempsum = open(get_resource_path('attributemins.csv')), 0       # returns (67)
-    for row in csv.reader(classminimums):
-        if ch_class == row[0]:
-            for a in range(1, 9):
-                tempsum += int(row[a])
+    tempsum = 0                                                 # returns (67)
+    with open(get_resource_path('attributemins.csv')) as classminimums:
+        for row in csv.reader(classminimums):
+            if ch_class == row[0]:
+                for a in range(1, 9):
+                    tempsum += int(row[a])
     return tempsum
 
 

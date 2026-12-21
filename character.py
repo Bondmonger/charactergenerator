@@ -73,29 +73,13 @@ class Character:
             self.psionic_strength = 0
             return
         self.age = agevalues.generate_age(self.race, self.classes, level)
-        pre_age_attrs = dict(self.attributes)               # snapshot for probabilistic bard eligibility check
         for k, v in self.attributes.items():
             self.attributes[k] = self.attributes[k] + self.age[3][k]
-        # ------------------------------------------------------------------
-        # Bard interception — must run after attributes are rolled.
-        # Designated path: always set the flag; eligibility is re-checked at
-        # the transition point (level 5–7) by which time age penalties will
-        # have resolved.
-        # Probabilistic path: checked against pre-age attributes so that age
-        # penalties don't silently disqualify a qualifying roll.
-        # ------------------------------------------------------------------
+        # Bard interception, path (a) only: a designated Bard (rolled or chosen) is flagged here and
+        # its eligibility is re-checked at each transition point. A plain Fighter who qualifies for
+        # Bard is NOT flagged at creation; path (b) is decided level by level in the dual-class check.
         if _designated_bard:
-            self.intended_class = 'Bard'                    # unconditional — check deferred to transition point
-        elif (self.classes == ['Fighter']
-              and self.race in ('Human', 'Half-elf')
-              and selectclass.bard_eligible(pre_age_attrs)):
-            # Plain Fighter who qualifies: bard track competes equally with
-            # all other dual-class destinations available to this character.
-            bard_options = selectclass.dual_class_options(
-                'Fighter', self.attributes, self.alignment, self.race,
-                bard_track=True)
-            if bard_options and random.random() < 1 / len(bard_options):
-                self.intended_class = 'Bard'
+            self.intended_class = 'Bard'
         self.display_class = generatecharacter.display_classes(self.classes)
         self.xp = generatecharacter.pc_xp(level)                                    # generates xp from mean
         self.level = generatecharacter.generate_level(self.attributes, self.classes, self.race, self.xp, self.excess)

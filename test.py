@@ -656,27 +656,18 @@ class TestDualClassEligibility(unittest.TestCase):
         self.options = dual_class_options
         selectclass._dual_class_attr_minimums.cache_clear()
 
-    # --- Bard NG carve-out ---------------------------------------------------
+    # --- NG Fighter: normal dual-class rejects, Bard track accepts -----------
 
-    def test_bard_track_ng_alignment_allowed(self):
-        """Fighter → Thief is normally LG/LN only, but NG gets a carve-out
-        when bard_track=True."""
-        # Str 15, Int 12, Wis 14, Dex 12, Con 12, Cha 15 — meets Fighter primaries
-        # and Thief Dex minimum.
-        attrs = {'Str': 15, 'Int': 12, 'Wis': 14, 'Dex': 17, 'Con': 12, 'Cha': 15, 'Com': 10, 'Exc': 0}
-        self.assertTrue(
-            self.eligible('Fighter', 'Thief', attrs,
-                          alignment='Neutral Good', race='Human', bard_track=True),
-            "NG Fighter on bard track should be eligible to pivot to Thief"
-        )
-
-    def test_bard_track_ng_rejected_without_flag(self):
-        """Same character, bard_track=False — NG should fail the alignment gate."""
+    def test_ng_fighter_to_thief_rejected_normally(self):
+        """Fighter → Thief is LG/LN only for normal dual-classing; NG fails."""
         attrs = {'Str': 15, 'Int': 12, 'Wis': 14, 'Dex': 12, 'Con': 12, 'Cha': 15, 'Com': 10, 'Exc': 0}
-        self.assertFalse(
-            self.eligible('Fighter', 'Thief', attrs, alignment='Neutral Good', race='Human', bard_track=False),
-            "NG Fighter without bard track should be rejected"
-        )
+        self.assertFalse(self.eligible('Fighter', 'Thief', attrs, alignment='Neutral Good', race='Human'))
+
+    def test_ng_fighter_accepted_on_bard_track(self):
+        """The same NG Fighter, with Bard minimums, qualifies via bard_track_eligible() at Fighter 5."""
+        from selectclass import bard_track_eligible
+        attrs = {'Str': 15, 'Int': 12, 'Wis': 15, 'Dex': 15, 'Con': 12, 'Cha': 15, 'Com': 10, 'Exc': 0}
+        self.assertTrue(bard_track_eligible('Fighter', attrs, 'Neutral Good', 'Human', 5))
 
     # --- Ranger with all three primaries -------------------------------------
 
@@ -685,7 +676,7 @@ class TestDualClassEligibility(unittest.TestCase):
         in dual_class_options() for at least one valid destination."""
         # Ranger primaries: Str 13, Wis 14, Con 14 (typical 1E values)
         attrs = {'Str': 15, 'Int': 15, 'Wis': 17, 'Dex': 13, 'Con': 15, 'Cha': 12, 'Com': 10, 'Exc': 0}
-        result = self.options('Ranger', attrs, alignment='Lawful Good', race='Human', bard_track=False)
+        result = self.options('Ranger', attrs, alignment='Lawful Good', race='Human')
         self.assertIsInstance(result, list)
         self.assertGreater(len(result), 0,
                            "Ranger with all primaries at 15 should have at least one valid destination")
@@ -697,7 +688,7 @@ class TestDualClassEligibility(unittest.TestCase):
         be dual-class eligible, regardless of attribute scores."""
         # Illusionist has no primary attribute in standard 1E rules.
         attrs = {'Str': 18, 'Int': 18, 'Wis': 18, 'Dex': 18, 'Con': 18, 'Cha': 18, 'Com': 10, 'Exc': 0}
-        result = self.options('Illusionist', attrs, alignment='Neutral', race='Human', bard_track=False)
+        result = self.options('Illusionist', attrs, alignment='Neutral', race='Human')
         self.assertEqual(result, [],
                          "A class with no primary attribute should return no dual-class options")
 
@@ -707,18 +698,25 @@ class TestDualClassEligibility(unittest.TestCase):
         """Half-elves are only dual-class eligible on the bard track.
         Any other combination should be rejected regardless of attributes."""
         attrs = {'Str': 17, 'Int': 16, 'Wis': 14, 'Dex': 16, 'Con': 15, 'Cha': 16, 'Com': 12, 'Exc': 0}
-        result = self.options('Fighter', attrs, alignment='Lawful Good', race='Half-elf', bard_track=False)
+        result = self.options('Fighter', attrs, alignment='Lawful Good', race='Half-elf')
         self.assertEqual(result, [],
             "Half-elf off the bard track should have no dual-class options")
 
     def test_half_elf_accepted_on_bard_track(self):
-        """A Half-elf Fighter with adequate stats on the bard track should
-        be eligible to pivot to Thief."""
-        attrs = {'Str': 15, 'Int': 12, 'Wis': 14, 'Dex': 17, 'Con': 12, 'Cha': 15, 'Com': 10, 'Exc': 0}
-        self.assertTrue(
-            self.eligible('Fighter', 'Thief', attrs, alignment='Neutral Good', race='Half-elf', bard_track=True),
-            "Half-elf Fighter on bard track should be eligible for Fighter → Thief"
-        )
+        """A Half-elf Fighter with Bard minimums qualifies via bard_track_eligible() at Fighter 5."""
+        from selectclass import bard_track_eligible
+        attrs = {'Str': 15, 'Int': 12, 'Wis': 15, 'Dex': 15, 'Con': 12, 'Cha': 15, 'Com': 10, 'Exc': 0}
+        self.assertTrue(bard_track_eligible('Fighter', attrs, 'Neutral Good', 'Half-elf', 5))
+
+    def test_qualifying_fighter_not_flagged_at_creation(self):
+        """Only designated Bards are flagged at creation; a plain Fighter who meets the
+        Bard minimums gets intended_class only if path (b) fires at Fighter 5-7."""
+        import character
+        attrs = [{'Str': 16, 'Int': 14, 'Wis': 16, 'Dex': 16, 'Con': 14, 'Cha': 16, 'Com': 12, 'Exc': 0},
+                 {k: 0 for k in ('Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com', 'Exc')}]
+        for _ in range(50):
+            ch = character.Character(level=1, race='Human', classes=['Fighter'], attrib_list=[dict(attrs[0]), dict(attrs[1])])
+            self.assertIsNone(ch.intended_class)
 
 
 # ---------------------------------------------------------------------------
