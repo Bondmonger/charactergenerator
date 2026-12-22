@@ -153,12 +153,9 @@ def choose_dual_class(char, destination):
 
     The bard-track picker translation ('Bard' from a single-class state →
     intended_class='Bard', destination Thief) now lives inside
-    Character.initiate_dual_class().  The stage 2→3 Bard transition starts
-    at 0 XP (preserved from the UI flow)."""
-    if destination == 'Bard' and char.dual_class is not None:
-        char.initiate_dual_class('Bard', starting_xp=0)
-    else:
-        char.initiate_dual_class(destination)
+    Character.initiate_dual_class().  Every transition starts the new class
+    at 0 XP; the XP held at that moment is frozen with the old class."""
+    char.initiate_dual_class(destination)
     return char
 
 

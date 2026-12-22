@@ -454,8 +454,16 @@ class Character:
 
         def _adj(raw, has_bonus):                                   # applies 10/11 if class has bonus, else identity
             return int(int(raw) * 10 / 11) if has_bonus else int(raw)
-        orig_xp_floor = _adj(generatecharacter.return_xp(original_class)[transition_level - 1], orig_bonus)
-        self.initiate_dual_class(destination, starting_xp=orig_xp_floor)
+
+        def _overhang(floor, ceil):                                 # lands 1-10% into the level; excess is sacrificed
+            return floor + int((ceil - floor) * random.randint(1, 10) / 100)
+        orig_xp_table = generatecharacter.return_xp(original_class)
+        orig_xp = _overhang(_adj(orig_xp_table[transition_level - 1], orig_bonus),
+                            _adj(orig_xp_table[transition_level], orig_bonus))
+        # REQUIRED: self.xp still holds the whole creation budget here, and initiate_dual_class() freezes
+        # whatever self.xp holds (frozen_xp). Without this line a drain back to the original class restores the budget.
+        self.xp = orig_xp
+        self.initiate_dual_class(destination)                       # destination starts at 0 xp
 
         # ---- Bard track: second transition (Thief → Bard) --------------------
         # Determine whether and at what Thief level the second transition fires.
@@ -473,16 +481,17 @@ class Character:
                     thief_transition_level = lvl
                     break
             if thief_transition_level is not None and sc.bard_eligible(self.attributes):
-                thief_xp_floor = _adj(generatecharacter.return_xp('Thief')[thief_transition_level - 1],
-                                      generatecharacter.bonus_check('Thief', attrs_list))
-                combined_xp = orig_xp_floor + thief_xp_floor
-                self.xp = combined_xp
+                thief_bonus = generatecharacter.bonus_check('Thief', attrs_list)
+                thief_xp_table = generatecharacter.return_xp('Thief')
+                thief_xp = _overhang(_adj(thief_xp_table[thief_transition_level - 1], thief_bonus),
+                                     _adj(thief_xp_table[thief_transition_level], thief_bonus))
+                self.xp = thief_xp                                  # Thief leg only; Fighter xp are already frozen
                 self.calculate_level(0, uncapped=True)
                 if self.dual_class is not None and 'Thief' in self.classes:
                     # Bard gets whatever XP remains from the total pool after
                     # Fighter and Thief legs are consumed.
                     bard_dest_bonus = generatecharacter.bonus_check('Bard', attrs_list)
-                    bard_xp_available = max(0, total_xp - combined_xp)
+                    bard_xp_available = max(0, total_xp - orig_xp - thief_xp)
                     bard_xp_table = generatecharacter.return_xp('Bard')
                     # Walk the table to find the highest Bard level affordable.
                     # bard_xp_table[N-1] = XP floor of level N.
@@ -498,11 +507,8 @@ class Character:
                             bard_lvl_ceil = _adj(bard_xp_table[bard_target_level], bard_dest_bonus)
                         else:
                             bard_lvl_ceil = bard_lvl_floor + 1
-                        bard_scatter = int((bard_lvl_ceil - bard_lvl_floor)
-                                          * random.randint(1, 10) / 100)
-                        self.initiate_dual_class('Bard', starting_xp=combined_xp)
-                        self.xp = combined_xp + min(bard_lvl_floor + bard_scatter,
-                                                    bard_lvl_ceil - 1)
+                        self.initiate_dual_class('Bard')            # freezes thief_xp; Bard starts at 0 xp
+                        self.xp = _overhang(bard_lvl_floor, bard_lvl_ceil)
                         self.calculate_level(0, uncapped=True)
                         self.display_class = 'Bard'
                         self.display_level = generatecharacter.display_level(self.level)
@@ -513,16 +519,15 @@ class Character:
         # XP legs are independent. Destination is always single-class — no doubling.
         dest_xp_floor = _adj(generatecharacter.return_xp(destination)[final_level - 1], dest_bonus)
         dest_xp_ceil  = _adj(generatecharacter.return_xp(destination)[final_level], dest_bonus)
-        dest_scatter  = int((dest_xp_ceil - dest_xp_floor) * random.randint(1, 10) / 100)
-        dest_xp       = dest_xp_floor + dest_scatter
-        # Clamp total XP so the character never resolves beyond final_level.
-        self.xp = min(orig_xp_floor + dest_xp, orig_xp_floor + dest_xp_ceil - 1)
+        self.xp = _overhang(dest_xp_floor, dest_xp_ceil)            # destination leg only; never exceeds final_level
         self.calculate_level(0, uncapped=True)
         self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
         self.display_level = generatecharacter.display_level(self.level, self.dual_class)
         self.hp = self._flatten()
 
-    def initiate_dual_class(self, destination: str, starting_xp: int = 1) -> None:
+    def initiate_dual_class(self, destination: str, starting_xp: int = 0) -> None:
+        # XP rule (owner, 2026-12-21): self.xp at the moment of transition is frozen with the class being left,
+        # and the new class starts at 0. Earlier classes' xp never count toward the new class.
         # ---- Bard-track entry intercept (stage 1 → 2) -------------------------
         # Bard is a career path, not a base class: choosing 'Bard' from a
         # single-class state means "enter the bard track," which is

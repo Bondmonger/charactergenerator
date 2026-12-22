@@ -13,7 +13,9 @@ The script does NOT depend on pytest — it uses only the stdlib
 unittest module so it can be run anywhere without extra installs.
 """
 
+import copy
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -2535,6 +2537,92 @@ class TestBardDrain(unittest.TestCase):
         ch.drain_level()
         self.assertEqual(ch.dual_class['frozen_xp'],
                          int(gc.return_xp('Fighter')[4]))
+
+
+class TestDualClassXP(unittest.TestCase):
+    """XP at dual-class transitions (owner ruling, 2026-12-21): the class being
+    left freezes the xp held at that moment and the new class starts at 0.
+    Generated characters freeze each earlier class 1-10% into its level.
+    Regression: generation froze the whole creation budget, and counted the
+    original class's xp toward the destination's level."""
+
+    @classmethod
+    def setUpClass(cls):
+        from character import Character
+        state = random.getstate()
+        cls.duals, cls.bards = [], []
+        try:
+            for seed in range(600):
+                random.seed(seed)
+                ch = Character(level=random.choice([6, 8, 10, 12]), race='Human', auto_dual_class=True,
+                               classes=random.choice([['Fighter'], ['Thief'], ['Cleric'], ['Bard']]))
+                if ch.dual_class is not None:
+                    (cls.bards if 'fighter_level' in ch.dual_class else cls.duals).append(ch)
+        finally:
+            random.setstate(state)
+
+    @staticmethod
+    def _band(ch, ch_class, level):
+        """(floor, ceiling) of a level, adjusted for the 10% xp bonus."""
+        import generatecharacter as gc
+        bonus = gc.bonus_check(ch_class, list(ch.attributes.values()))
+        return [int(int(x) * 10 / 11) if bonus else int(x) for x in gc.return_xp(ch_class)[level - 1:level + 1]]
+
+    def _assert_overhang(self, ch, ch_class, level, xp):
+        floor, ceiling = self._band(ch, ch_class, level)
+        low, high = (floor + int((ceiling - floor) * pct / 100) for pct in (1, 10))     # whole xp, rounded down
+        self.assertTrue(low <= xp <= high,
+                        f'{ch_class} {level}: {xp} xp is outside {low}-{high} (level spans {floor}-{ceiling})')
+
+    def test_sample_is_not_empty(self):
+        self.assertGreater(len(self.duals), 10)
+        self.assertGreater(len(self.bards), 10)
+
+    def test_generated_dual_class_freezes_original_1_to_10_percent_into_level(self):
+        for ch in self.duals:
+            d = ch.dual_class
+            self._assert_overhang(ch, d['original'], d['original_level'], d['frozen_xp'])
+
+    def test_generated_bard_freezes_thief_and_fighter_legs(self):
+        for ch in self.bards:
+            d = ch.dual_class
+            self._assert_overhang(ch, 'Thief', d['original_level'], d['frozen_xp'])
+            self._assert_overhang(ch, 'Fighter', d['fighter_level'], d['fighter_frozen_xp'])
+
+    def test_generated_xp_belongs_to_the_active_class_only(self):
+        for ch in self.duals + self.bards:
+            self._assert_overhang(ch, ch.classes[0], ch.level[0], ch.xp)
+
+    def test_generated_dual_class_drains_back_to_original_with_frozen_xp(self):
+        ch = copy.deepcopy(self.duals[0])
+        original, level, frozen = (ch.dual_class[k] for k in ('original', 'original_level', 'frozen_xp'))
+        for _ in range(30):
+            ch.drain_level()
+            if ch.dual_class is None:
+                break
+        self.assertEqual((ch.classes, ch.level, ch.xp), ([original], [level], frozen))
+
+    def test_interactive_transitions_start_at_zero_xp(self):
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        fighter_xp = ch.xp
+        gameservices.choose_dual_class(ch, 'Bard')          # Fighter -> Thief
+        self.assertEqual((ch.xp, ch.level, ch.dual_class['frozen_xp']), (0, [1], fighter_xp))
+
+    def test_fighter_5_to_magic_user_and_back(self):
+        """Owner's example: Fighter 5 + 4,000 xp -> Magic User; one drain restores
+        Fighter 5 with the same xp, the next lands midway through Fighter 4."""
+        import gameservices
+        ch = make_bard_capable_fighter(level=5)
+        floor_4, floor_5 = self._band(ch, 'Fighter', 4)
+        ch.xp = floor_5 + 4000
+        gameservices.choose_dual_class(ch, 'Magic User')
+        self.assertEqual((ch.classes, ch.level, ch.xp), (['Magic User'], [1], 0))
+        ch.drain_level()
+        self.assertEqual((ch.classes, ch.level, ch.xp), (['Fighter'], [5], floor_5 + 4000))
+        ch.drain_level()
+        self.assertEqual(ch.level, [4])
+        self.assertAlmostEqual(ch.xp, (floor_4 + floor_5) / 2, delta=1)
 
 
 class TestDesignatedBardCreation(unittest.TestCase):
