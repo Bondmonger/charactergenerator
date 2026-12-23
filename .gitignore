@@ -1,0 +1,16 @@
+# Python setup and temporary files
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# PyCharm's own settings
+.idea/
+
+# Saved parties
+party/
+*.pkl
+
+# Built versions of the program
+build/
+dist/
