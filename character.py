@@ -217,7 +217,10 @@ class Character:
             return temp * multiplier
         dest_class, dest_level = self.classes[0], self.level[0]
         orig_class, orig_level = self.dual_class['original'], self.dual_class['original_level']
-        dest_con = max(0, _class_con(dest_class, dest_level) - _class_con(dest_class, orig_level))
+        if dest_level > orig_level:
+            dest_con = _class_con(dest_class, dest_level) - _class_con(dest_class, orig_level)  # negative at low con
+        else:                                               # no con at or below the original level (without this check,
+            dest_con = 0                                    # a con PENALTY comes out as a bonus: -1 - -9 = +8)
         orig_con = _class_con(orig_class, orig_level)
         self.hp_history[-1] = [dest_con, orig_con]
 
@@ -245,7 +248,7 @@ class Character:
 
         # Bard con: 0 until bard_level > thief_level, then accrues for levels above thief_level
         if bard_level > thief_level:
-            bard_con = max(0, _class_con('Bard', bard_level) - _class_con('Bard', thief_level))
+            bard_con = _class_con('Bard', bard_level) - _class_con('Bard', thief_level)         # negative at low con
         else:
             bard_con = 0
 
@@ -631,6 +634,7 @@ class Character:
             # reconstructs Thief|Fighter dual_class dict so post-crossover state retains Fighter as stage 1
             self.dual_class = {'original': 'Fighter', 'destination': 'Thief', 'original_level': fighter_level,
                                'original_hp': [fighter_rolls[:], [frozen_con[1]]], 'frozen_xp': fighter_xp}
+            self._recompute_dual_class_con()                        # con may have changed while a Bard
             self.hp = self._flatten()
             self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
             self.display_level = generatecharacter.display_level(self.level, self.dual_class)
@@ -645,6 +649,8 @@ class Character:
         self.classes, self.level = [original], [original_level]
         self.hp_history = self.dual_class['original_hp']            # restored deep copy
         self.xp, self.dual_class = self.dual_class['frozen_xp'], None
+        self.hp_history = [row[:] for row in self.hp_history[:-1]]  # rolls are restored as frozen, but the con bonus
+        hitpoints.con_bonus(self.hp_history, [datalocus.call_hp(original)], self.attributes['Con'])     # uses current Con
         self.hp, self.display_class = self._flatten(), generatecharacter.display_classes(self.classes[:])
         self.display_level = generatecharacter.display_level(self.level)
         next_level_raw = generatecharacter.generate_level(

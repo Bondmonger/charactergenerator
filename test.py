@@ -868,18 +868,18 @@ class TestAutoDualClass(unittest.TestCase):
 
     def test_dual_class_units_appear_in_bulk(self):
         """With auto_dual_class=True, at least some Human level-9 units should
-        dual-class.  Generate 200 and assert at least one has dual_class set.
+        dual-class.  Generate up to 600 and assert at least one has dual_class set.
         (Probabilistic — vanishingly unlikely to fail if probs are non-zero.)"""
         from character import Character
         found = False
-        for _ in range(200):
+        for _ in range(600):
             c = Character(level=9, race='Human', gender='male',
                           classes=['Fighter'], auto_dual_class=True)
             if c.dual_class is not None:
                 found = True
                 break
         self.assertTrue(found,
-                        "Expected at least one dual-class unit in 200 Human Fighter-9s")
+                        "Expected at least one dual-class unit in 600 Human Fighter-9s")
 
     def test_no_dual_class_when_flag_off(self):
         """With auto_dual_class=False (default), dual_class must always be None."""
@@ -891,11 +891,10 @@ class TestAutoDualClass(unittest.TestCase):
 
     def test_auto_dual_class_xp_arithmetic(self):
         """XP on a dual-classed unit must satisfy two invariants:
-          1. Total XP is at least the original class floor for the transition level.
-          2. The destination leg (total XP minus original floor) is positive and
-             below the next threshold above whatever level the destination actually
-             reached — keyed to the actual destination class and level, not a fixed
-             target level.
+          1. The original class's frozen XP falls within its transition level.
+          2. XP counts the destination class only, and falls within whatever level
+             the destination actually reached (owner ruling, 2026-12-21: earlier
+             classes' XP never count toward the new class).
         Runs up to 500 attempts to guarantee a dual-classed unit is found."""
         import generatecharacter
         from character import Character
@@ -920,19 +919,12 @@ class TestAutoDualClass(unittest.TestCase):
         def _adj(raw, has_bonus):
             return int(int(raw) * 10 / 11) if has_bonus else int(raw)
 
-        orig_floor = _adj(generatecharacter.return_xp(orig)[orig_lvl - 1], orig_bonus)
-        # Ceiling is the next threshold above the destination's actual level.
-        dest_ceil  = _adj(generatecharacter.return_xp(dest)[dest_lvl], dest_bonus)
+        def _assert_within_level(xp, ch_class, level, has_bonus):
+            floor, ceiling = (_adj(raw, has_bonus) for raw in generatecharacter.return_xp(ch_class)[level - 1:level + 1])
+            self.assertTrue(floor <= xp < ceiling, f'{ch_class} {level}: {xp} xp is outside {floor}-{ceiling}')
 
-        # Invariant 1: total XP is at least the original class floor
-        self.assertGreaterEqual(dual.xp, orig_floor,
-                                "Total XP must be at least the original class floor")
-        # Invariant 2: destination leg is positive and below the next level threshold
-        dest_xp = dual.xp - orig_floor
-        self.assertGreater(dest_xp, 0,
-                           "Destination XP leg must be positive")
-        self.assertLess(dest_xp, dest_ceil,
-                        "Destination XP leg must not reach the ceiling of the destination's actual level")
+        _assert_within_level(dual.dual_class['frozen_xp'], orig, orig_lvl, orig_bonus)
+        _assert_within_level(dual.xp, dest, dest_lvl, dest_bonus)
 
     def test_dual_class_unit_has_valid_structure(self):
         """A dual-classed unit produced by auto_dual_class must have a valid
@@ -2401,10 +2393,10 @@ class TestServiceGeneration(unittest.TestCase):
         self.config.level = 9
         self.config.bulk_race = 'Human'
         self.config.bulk_charclass = 'Fighter'
-        self.config.samplesize = 40
+        self.config.samplesize = 400                       # ~4% go dual; 40 units missed one run in four
         self.config.dual_class_enabled = True
         units = gameservices.generate_bulk(self.config)
-        self.assertEqual(len(units), 40)
+        self.assertEqual(len(units), 400)
         self.assertTrue(any(u.dual_class is not None for u in units))
 
     def test_generate_bulk_honors_toggle_disabled(self):
@@ -2623,6 +2615,162 @@ class TestDualClassXP(unittest.TestCase):
         ch.drain_level()
         self.assertEqual(ch.level, [4])
         self.assertAlmostEqual(ch.xp, (floor_4 + floor_5) / 2, delta=1)
+
+
+class TestRevertHP(unittest.TestCase):
+    """HP rolls and con bonuses when a drain undoes a dual-class transition.
+    Frozen rolls always come back untouched; the con bonus follows current Con.
+    Regression: the con bonus from the moment of transition was restored even
+    if Con had changed since, for ordinary dual-class characters and Bards."""
+
+    @staticmethod
+    def _fighter(con, level=5):
+        import hitpoints
+        ch = make_bard_capable_fighter(level=level)
+        ch.next_level = [int(ch.next_level[0]), ch.next_level[1]]
+        ch.attributes['Con'] = con
+        ch.hp_history = hitpoints.generate_hp(['Fighter'], [level], con)
+        ch.hp = ch._flatten()
+        return ch
+
+    def _climb(self, ch, level):
+        for _ in range(60):                                 # one level per award
+            if ch.level[0] >= level:
+                break
+            ch.award_xp(int(ch.next_level[0]) - ch.xp + 5)
+        self.assertEqual(ch.level[0], level)
+
+    def _bard(self, con, thief_level=7):
+        """Fighter 5 -> Thief -> Bard 1.  Returns (bard, Fighter snapshot, Thief|Fighter snapshot)."""
+        import gameservices
+        ch = self._fighter(con)
+        fighter = self._snapshot(ch)
+        gameservices.choose_dual_class(ch, 'Bard')
+        self._climb(ch, thief_level)
+        thief = self._snapshot(ch)
+        gameservices.choose_dual_class(ch, 'Bard')
+        self.assertEqual(ch.classes, ['Bard'])
+        return ch, fighter, thief
+
+    @staticmethod
+    def _snapshot(ch):
+        return copy.deepcopy((ch.classes, ch.level, ch.hp_history, ch.hp))
+
+    @staticmethod
+    def _drain_until_revert(ch):
+        stage = ch.dual_class
+        for _ in range(40):
+            ch.drain_level()
+            if ch.dual_class is not stage:
+                return
+        raise AssertionError('character never reverted')
+
+    # ---- Con unchanged: each revert restores exactly what was there ----------
+
+    def test_bard_reverts_to_exact_thief_and_then_fighter_hp(self):
+        for con in (14, 16, 18):
+            with self.subTest(con=con):
+                ch, fighter, thief = self._bard(con)
+                self._climb(ch, 9)                          # gain some Bard hp first; all of it must go
+                self._drain_until_revert(ch)
+                self.assertEqual(self._snapshot(ch), thief)
+                self._drain_until_revert(ch)
+                self.assertEqual(self._snapshot(ch), fighter)
+
+    # ---- drain within the Bard stage -----------------------------------------
+
+    def test_bard_8_to_7_loses_last_roll_and_bard_con_only(self):
+        """Con 18: the Bard con slot is +2 at Bard 8 (above Thief 7) and 0 at Bard 7."""
+        ch, _, thief = self._bard(18)
+        self._climb(ch, 8)
+        rolls, thief_con = ch.hp_history[0][:], thief[2][-1]
+        self.assertEqual(ch.hp_history[-1], [2] + thief_con)
+        hp_at_8 = ch.hp
+        ch.drain_level()
+        self.assertEqual(ch.level, [7])
+        self.assertEqual(ch.hp_history, [rolls[:7]] + thief[2][:2] + [[0] + thief_con])
+        self.assertEqual(ch.hp, hp_at_8 - rolls[7] - 2)
+
+    # ---- Con changed after the transition ------------------------------------
+
+    def test_ordinary_revert_uses_current_con(self):
+        """Fighter 5 at Con 16 (+2 a level) -> Thief; Con then changes."""
+        import gameservices
+        for new_con, fighter_con in ((18, 20), (16, 10), (12, 0)):
+            with self.subTest(new_con=new_con):
+                ch = self._fighter(16)
+                rolls = ch.hp_history[0][:]
+                gameservices.choose_dual_class(ch, 'Thief')
+                ch.change_attribute('Con', new_con - 16)
+                hp_as_thief_1 = ch.hp
+                ch.drain_level()
+                self.assertEqual((ch.classes, ch.level), (['Fighter'], [5]))
+                self.assertEqual(ch.hp_history, [rolls, [fighter_con]])
+                self.assertEqual(ch.hp, hp_as_thief_1)      # Thief 1 adds no hp, so losing it costs none
+
+    def test_bard_revert_uses_current_con(self):
+        """Thief and Fighter con stay frozen while a Bard; both follow current Con after the revert."""
+        for new_con, thief_con, fighter_con in ((18, 4, 20), (12, 0, 0)):
+            with self.subTest(new_con=new_con):
+                ch, fighter, thief = self._bard(16)
+                self.assertEqual(ch.hp_history[-1], [0, 4, 10])
+                ch.change_attribute('Con', new_con - 16)
+                self.assertEqual(ch.hp_history[-1], [0, 4, 10])
+                self._drain_until_revert(ch)
+                self.assertEqual(ch.hp_history, thief[2][:2] + [[thief_con, fighter_con]])
+                self.assertEqual(ch.hp, sum(map(sum, ch.hp_history)))
+                self._drain_until_revert(ch)
+                self.assertEqual(ch.hp_history, [fighter[2][0], [fighter_con]])
+                self.assertEqual(ch.hp, sum(map(sum, ch.hp_history)))
+
+    def test_low_con_never_becomes_a_bonus_below_crossover(self):
+        """Regression: at Con 6 (-1 a level) a Thief 1 | Fighter 5 gained +4 hp on the Thief slot."""
+        import gameservices
+        ch = self._fighter(16)
+        gameservices.choose_dual_class(ch, 'Thief')
+        ch.change_attribute('Con', -10)
+        self.assertEqual(ch.hp_history[-1], [0, -5])
+
+    def test_con_penalty_applies_to_new_class_past_crossover(self):
+        """Owner ruling (2026-12-23): a con penalty counts in both classes.  Con 6 is
+        -1 a level: 5 Fighter levels, then each Thief level past 5."""
+        import gameservices
+        ch = self._fighter(16)
+        gameservices.choose_dual_class(ch, 'Thief')
+        ch.change_attribute('Con', -10)
+        self._climb(ch, 5)
+        self.assertEqual(ch.hp_history[-1], [0, -5])
+        for level, penalty in ((6, -1), (8, -3)):
+            self._climb(ch, level)
+            self.assertEqual(ch.hp_history[-1], [penalty, -5])
+            self.assertEqual(ch.hp, sum(map(sum, ch.hp_history)))
+
+    def test_con_penalty_applies_to_bard_past_thief_level(self):
+        """Same ruling at the Bard stage; the Thief and Fighter slots stay frozen."""
+        ch, _, _ = self._bard(16)
+        ch.change_attribute('Con', -10)
+        self._climb(ch, 7)
+        self.assertEqual(ch.hp_history[-1], [0, 4, 10])
+        self._climb(ch, 9)
+        self.assertEqual(ch.hp_history[-1], [-2, 4, 10])
+
+
+class TestLowAbilityClassLimits(unittest.TestCase):
+    """PHB ability tables (owner ruling, 2026-12-23): at 5 or lower in an ability, a
+    character can only be the class named there.  Occidental classes only; Oriental
+    Adventures classes have their own minimums."""
+
+    PHB_CLASSES = ('Acrobat', 'Assassin', 'Barbarian', 'Bard', 'Cavalier', 'Cleric', 'Druid', 'Fighter',
+                   'Illusionist', 'Magic User', 'Monk', 'Paladin', 'Ranger', 'Thief')
+    ONLY_CLASS_AT_5 = {'Str': ['Magic User'], 'Int': ['Fighter'], 'Wis': ['Acrobat', 'Thief'],
+                       'Dex': ['Cleric'], 'Con': ['Illusionist'], 'Cha': ['Assassin']}
+
+    def test_5_or_lower_allows_only_the_named_class(self):
+        import datalocus
+        for column, (attr, allowed) in enumerate(self.ONLY_CLASS_AT_5.items()):
+            for score in (3, 4, 5):
+                with self.subTest(attr=attr, score=score):
+                    self.assertEqual([c for c in self.PHB_CLASSES if score >= datalocus.minimums(c)[column]], allowed)
 
 
 class TestDesignatedBardCreation(unittest.TestCase):
