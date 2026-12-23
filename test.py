@@ -19,6 +19,7 @@ import random
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 # ---------------------------------------------------------------------------
 # Make sure the project root is on sys.path so all the game modules resolve.
@@ -2187,7 +2188,8 @@ def make_bard_capable_fighter(level=5, event_bus=None):
     ch.xp = int(gc.return_xp('Fighter')[level - 1])      # force unconditionally —
     ch.level = [level]                                   # generate_level scatter can
     ch.alignment = 'Neutral'                             # land a level low
-    return ch
+    ch.attributes.update({'Str': 16, 'Int': 13, 'Wis': 15, 'Dex': 15, 'Con': 14, 'Cha': 16, 'Com': 10, 'Exc': 0})
+    return ch                                            # re-pinned: a random age penalty could cost Bard eligibility
 
 
 class TestBardInterceptInDomain(unittest.TestCase):
@@ -2560,7 +2562,13 @@ class TestDualClassXP(unittest.TestCase):
         bonus = gc.bonus_check(ch_class, list(ch.attributes.values()))
         return [int(int(x) * 10 / 11) if bonus else int(x) for x in gc.return_xp(ch_class)[level - 1:level + 1]]
 
+    def _assert_within_level(self, ch, ch_class, level, xp):
+        floor, ceiling = self._band(ch, ch_class, level)
+        self.assertTrue(floor <= xp < ceiling, f'{ch_class} {level}: {xp} xp is outside {floor}-{ceiling}')
+
     def _assert_overhang(self, ch, ch_class, level, xp):
+        if ch.xp == 0:                                      # budget ran out inside the 1-10% band
+            return self._assert_within_level(ch, ch_class, level, xp)
         floor, ceiling = self._band(ch, ch_class, level)
         low, high = (floor + int((ceiling - floor) * pct / 100) for pct in (1, 10))     # whole xp, rounded down
         self.assertTrue(low <= xp <= high,
@@ -2583,7 +2591,47 @@ class TestDualClassXP(unittest.TestCase):
 
     def test_generated_xp_belongs_to_the_active_class_only(self):
         for ch in self.duals + self.bards:
-            self._assert_overhang(ch, ch.classes[0], ch.level[0], ch.xp)
+            self._assert_within_level(ch, ch.classes[0], ch.level[0], ch.xp)
+
+    def test_generated_career_spends_exactly_the_xp_budget(self):
+        """Owner ruling (2026-12-23): a Fighter with 110,000 xp who switches at 4th freezes
+        about 8,400 and has the remaining 101,600 to spend on Cleric levels."""
+        from character import Character
+        state = random.getstate()
+        try:
+            for budget in (20_000, 45_000, 110_000, 400_000):
+                duals = bards = 0
+                for seed in range(250):
+                    random.seed(seed)
+                    with mock.patch('generatecharacter.pc_xp', return_value=budget):
+                        ch = Character(level=9, race='Human', auto_dual_class=True,
+                                       classes=[('Fighter', 'Thief', 'Cleric', 'Bard')[seed % 4]])
+                    d = ch.dual_class
+                    if d is None:
+                        continue
+                    duals, bards = duals + 1, bards + ('fighter_level' in d)
+                    self.assertEqual(d['frozen_xp'] + d.get('fighter_frozen_xp', 0) + ch.xp, budget)
+                self.assertGreater(duals, 0)
+                if budget >= 110_000:
+                    self.assertGreater(bards, 0)
+        finally:
+            random.setstate(state)
+
+    def test_generated_fighter_4_to_cleric_buys_cleric_levels_with_the_rest(self):
+        """110,000 xp, switching at Fighter 4: the Cleric reaches the level the leftover buys."""
+        import generatecharacter as gc
+        import selectclass
+        ch = make_bard_capable_fighter(level=8)
+        ch.xp = 110_000
+        with mock.patch.object(selectclass, 'dual_class_options', return_value=['Cleric']), \
+                mock.patch.object(selectclass, 'dual_class_transition_prob', side_effect=lambda _, lvl: float(lvl == 4)):
+            ch._apply_auto_dual_class(8, 110_000)
+        self.assertEqual((ch.dual_class['original'], ch.dual_class['original_level']), ('Fighter', 4))
+        self._assert_overhang(ch, 'Fighter', 4, ch.dual_class['frozen_xp'])
+        self.assertEqual(ch.xp, 110_000 - ch.dual_class['frozen_xp'])
+        level = [0]
+        gc.increment_xp(['Cleric'], level, ch.xp, ch.attributes)
+        self.assertEqual(ch.level[0], level[0])
 
     def test_generated_dual_class_drains_back_to_original_with_frozen_xp(self):
         ch = copy.deepcopy(self.duals[0])
