@@ -2933,7 +2933,7 @@ class TestDomainHeadlessness(unittest.TestCase):
         'savegamestat.py', 'attributes.py', 'agevalues.py',
         'heightweight.py', 'party.py', 'psionics.py', 'mobstatblock.py',
         'mob_statblock_converter.py', 'charalign.py',
-        'generationconfig.py', 'gameservices.py',
+        'generationconfig.py', 'gameservices.py', 'webapp.py',
     ]
 
     def test_no_domain_module_imports_tkinter(self):
@@ -2952,6 +2952,79 @@ class TestDomainHeadlessness(unittest.TestCase):
                     self.assertNotEqual(
                         (node.module or '').split('.')[0], 'tkinter',
                         f"{filename} imports from tkinter")
+
+
+# ===========================================================================
+# WEB PAGE (webapp.py)
+# ===========================================================================
+
+class TestWebApp(unittest.TestCase):
+    """The FastAPI server: page, options and character generation."""
+
+    def setUp(self):
+        import selectclass
+        import webapp
+        from fastapi.testclient import TestClient
+        self.webapp = webapp
+        self.client = TestClient(webapp.app)
+        self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+
+    def generate(self, **settings):
+        return self.client.post('/api/generate-character', json=settings)
+
+    def test_page_loads(self):
+        response = self.client.get('/')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('text/html', response.headers['content-type'])
+        self.assertIn('Generate', response.text)
+
+    def test_options_match_generationconfig(self):
+        import generationconfig
+        options = self.client.get('/api/options').json()
+        self.assertEqual(options['levels'], generationconfig.LEVEL_OPTIONS)
+        self.assertEqual(options['oa_blends'], list(generationconfig.OA_BLEND_OPTIONS))
+        self.assertEqual(options['default_oa_blend'], generationconfig.DEFAULT_OA_LABEL)
+
+    def test_settings_reach_the_service_layer(self):
+        import gameservices
+        with mock.patch.object(gameservices, 'generate_character',
+                               wraps=gameservices.generate_character) as service:
+            response = self.generate(level=7, oa_blend='50%', dual_class=False)
+        self.assertEqual(response.status_code, 200)
+        config = service.call_args.args[0]
+        self.assertEqual((config.level, config.oa_blend_label, config.dual_class_enabled), (7, '50%', False))
+
+    def test_sheet_matches_character(self):
+        import character
+        for level in range(1, 17):
+            char = character.Character(level, auto_dual_class=True)
+            sheet = self.webapp.character_sheet(char)
+            self.assertEqual(sheet['hp'], char.hp)
+            self.assertEqual(sheet['ac'], 10 + char.calculate_ac())
+            self.assertEqual(sheet['thac0'], 20 + char.calculate_thaco())
+            self.assertEqual(sheet['character_class'], char.display_class)
+            self.assertEqual(sheet['abilities'][0]['score'], char.display_strength())
+
+    def test_every_level_generates_without_internals(self):
+        for level in range(1, 17):
+            response = self.generate(level=level)
+            self.assertEqual(response.status_code, 200)
+            for internal in ('dual_class', 'hp_history', 'intended_class'):
+                self.assertNotIn(internal, response.json())
+
+    def test_zero_level_character_has_a_sheet(self):
+        import character
+        import gameservices
+        zero = character.Character(1, race='Human', classes=['0-level'])
+        with mock.patch.object(gameservices, 'generate_character', return_value=zero):
+            response = self.generate()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['level'], '0')
+        self.assertIsNone(response.json()['xp_to_next_level'])
+
+    def test_bad_settings_are_rejected(self):
+        for settings in ({'level': 0}, {'level': 17}, {'oa_blend': '3%'}):
+            self.assertEqual(self.generate(**settings).status_code, 422, settings)
 
 
 # ===========================================================================

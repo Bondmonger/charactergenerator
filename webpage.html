@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AD&amp;D character generator</title>
+<style>
+  /* Fixed-width text on black in beveled panels, after the desktop chargen and the Gold Box games.
+     To try another font, put its name first in the --font list. */
+  :root { --font: Consolas, "Cascadia Mono", "Courier New", monospace;
+          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --bevel: #8a8a8a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
+  main { max-width: 940px; margin: 0 auto; padding: 16px; }
+  .panel { border: 4px ridge var(--bevel); padding: 6px 10px; }
+  select, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
+
+  form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 3ch; }
+  select { border: 1px solid var(--bevel); padding: 2px 4px; }
+  input { width: 16px; height: 16px; margin: 0; vertical-align: -2px; accent-color: var(--bright); }
+  button { margin-left: auto; padding: 3px 2ch; border: 3px outset var(--bevel); cursor: pointer; }
+  button u { color: var(--green); }
+  button:hover:enabled { background: var(--bright); color: var(--black); }
+  button:hover:enabled u { color: inherit; }
+  button:active { border-style: inset; }
+  :focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+
+  #title { margin: 0; font-size: inherit; font-weight: normal; color: var(--bright); min-height: 1.25em;
+           overflow-wrap: anywhere; }
+  .columns { display: grid; grid-template-columns: 20ch 1fr; }
+  dl, dd { margin: 0; }
+  dl div { display: flex; gap: 1ch; }
+  dd { color: var(--bright); }
+  #combat { margin-bottom: 1.25em; }
+  #combat dt, #abilities dt { width: 4ch; }
+  #details dt { width: 11ch; flex: none; }
+  #message { margin: 0; min-height: 1.25em; }
+  #message.error { color: var(--bright); }
+  @media (max-width: 520px) {
+    main { padding: 6px; }
+    .columns { grid-template-columns: 14ch 1fr; }
+    #details div { display: block; }
+    #details dd { padding-left: 2ch; }
+    button { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <form id="settings" class="panel">
+    <label>level: <select id="level"></select></label>
+    <label>OA blend: <select id="oa-blend"></select></label>
+    <label>auto dual-class: <input type="checkbox" id="dual-class" checked></label>
+    <button id="generate" aria-keyshortcuts="C" disabled>Generate <u>C</u>haracter</button>
+  </form>
+  <article id="sheet" aria-live="polite" hidden>
+    <h1 id="title" class="panel"></h1>
+    <div class="columns">
+      <div class="panel">
+        <dl id="combat"></dl>
+        <dl id="abilities"></dl>
+      </div>
+      <dl id="details" class="panel"></dl>
+    </div>
+  </article>
+  <p id="message" class="panel" role="status">Press C to generate a character.</p>
+</main>
+<script>
+const get = id => document.getElementById(id);
+
+function fillSelect(select, values, chosen) {
+  for (const value of values) select.add(new Option(value, value, false, value === chosen));
+}
+
+function fillList(list, rows) {               // rows = [[label, value], ...]
+  list.replaceChildren(...rows.map(([label, value]) => {
+    const row = document.createElement('div');
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = label + ':';
+    dd.textContent = value;
+    row.append(dt, dd);
+    return row;
+  }));
+}
+
+function height(inches) {
+  return `${Math.floor(inches / 12)}'` + (inches % 12 ? ` ${inches % 12}"` : '');
+}
+
+function showSheet(c) {
+  get('title').textContent = `${c.name ? c.name + ', ' : ''}${c.level} ${c.race} ${c.character_class}`;
+  fillList(get('combat'), [['HP', c.hp], ['AC', c.ac], ['TH', c.thac0]]);
+  fillList(get('abilities'), c.abilities.map(a => [a.name, a.score]));
+  const next = c.xp_to_next_level === null ? 'none'
+    : `${c.xp_to_next_level.toLocaleString()} xp to go (${c.next_level_class})`;
+  fillList(get('details'), [
+    ['Alignment', c.alignment],
+    ['Gender', c.gender],
+    ['Age', `${c.age} (${c.age_category})`],
+    ['Size', `${height(c.height_inches)}, ${c.weight_lbs} lbs`],
+    ['Movement', `${c.movement}"`],
+    ['Damage', c.damage_bonus > 0 ? `+${c.damage_bonus}` : c.damage_bonus],
+    ['Psionics', c.psionics],
+    ['XP', c.xp.toLocaleString()],
+    ['Next level', next],
+  ]);
+  get('sheet').hidden = false;
+}
+
+async function request(url, settings) {
+  const response = await fetch(url, settings);
+  if (!response.ok) throw new Error(`the server answered with error ${response.status}`);
+  return response.json();
+}
+
+function showError(error) {
+  get('message').className = 'panel error';
+  get('message').textContent = error instanceof TypeError
+    ? "Can't reach the server. Start webapp.py in PyCharm, then reload this page."
+    : `No character was generated: ${error.message}. The details are in PyCharm's Run window.`;
+}
+
+get('settings').addEventListener('submit', async event => {
+  event.preventDefault();
+  get('generate').disabled = true;
+  try {
+    showSheet(await request('/api/generate-character', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        level: Number(get('level').value),
+        oa_blend: get('oa-blend').value,
+        dual_class: get('dual-class').checked,
+      }),
+    }));
+    get('message').className = 'panel';
+    get('message').textContent = 'Press C for another character.';
+  } catch (error) {
+    showError(error);
+  }
+  get('generate').disabled = false;
+});
+
+document.addEventListener('keydown', event => {      // C generates, as in the desktop app
+  if (event.key.toLowerCase() !== 'c' || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  event.preventDefault();
+  get('generate').click();                           // does nothing while the button is disabled
+});
+
+request('/api/options').then(options => {
+  fillSelect(get('level'), options.levels);
+  fillSelect(get('oa-blend'), options.oa_blends, options.default_oa_blend);
+  get('generate').disabled = false;
+}).catch(showError);
+</script>
+</body>
+</html>
