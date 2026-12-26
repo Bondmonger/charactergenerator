@@ -11,147 +11,293 @@
           --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --bevel: #8a8a8a; }
   * { box-sizing: border-box; }
   body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
-  main { max-width: 940px; margin: 0 auto; padding: 16px; }
-  .panel { border: 4px ridge var(--bevel); padding: 6px 10px; }
-  select, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
-
-  form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 3ch; }
-  select { border: 1px solid var(--bevel); padding: 2px 4px; }
-  input { width: 16px; height: 16px; margin: 0; vertical-align: -2px; accent-color: var(--bright); }
-  button { margin-left: auto; padding: 3px 2ch; border: 3px outset var(--bevel); cursor: pointer; }
-  button u { color: var(--green); }
-  button:hover:enabled { background: var(--bright); color: var(--black); }
-  button:hover:enabled u { color: inherit; }
-  button:active { border-style: inset; }
+  main { max-width: 1100px; margin: 0 auto; padding: 12px;
+         display: grid; grid-template-columns: 18ch 1fr 44ch; grid-template-areas:
+           "title title party" "scores details party" "message message settings" "commands commands commands"; }
+  .panel { border: 4px ridge var(--bevel); padding: 6px 10px; min-width: 0; }
+  select, input, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
   :focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+  dl, dd, h1, p { margin: 0; }
 
-  #title { margin: 0; font-size: inherit; font-weight: normal; color: var(--bright); min-height: 1.25em;
-           overflow-wrap: anywhere; }
-  .columns { display: grid; grid-template-columns: 20ch 1fr; }
-  dl, dd { margin: 0; }
+  #title { grid-area: title; font-size: inherit; font-weight: normal; color: var(--bright); min-height: 3.4em;
+           white-space: pre-line; overflow-wrap: anywhere; }
+  #scores { grid-area: scores; }
+  #details { grid-area: details; }
+  #party { grid-area: party; }
+  #settings { grid-area: settings; display: grid; gap: 4px; }
+  #message { grid-area: message; }
+  #commands { grid-area: commands; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 3ch; min-height: 44px; }
+
   dl div { display: flex; gap: 1ch; }
   dd { color: var(--bright); }
   #combat { margin-bottom: 1.25em; }
-  #combat dt, #abilities dt { width: 4ch; }
+  #scores dt { width: 4ch; }
+  #scores dd { min-width: 5ch; }
   #details dt { width: 11ch; flex: none; }
-  #message { margin: 0; min-height: 1.25em; }
-  #message.error { color: var(--bright); }
+
+  /* Buttons are plain text, as in the desktop app; the hotkey letter is underlined and green */
+  button { border: 0; padding: 0 2px; cursor: pointer; text-align: left; }
+  button u { color: var(--green); }
+  button:hover, .selected { background: var(--bright); color: var(--black); }
+  button:hover u, .selected u { color: inherit; }
+  #commands button { padding: 4px 6px; }
+  #scores button { padding: 0 3px; color: var(--text); }
+  #scores button:hover { color: var(--black); }
+
+  .member { display: grid; grid-template-columns: 1fr 4ch 4ch 4ch; gap: 1ch; width: 100%; padding: 0 4px; }
+  .member span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .member span + span { text-align: right; }
+  .empty, .heading { color: var(--text); }
+
+  select { border: 1px solid var(--bevel); padding: 1px 4px; }
+  #settings label { display: grid; grid-template-columns: 16ch auto; gap: 1ch; justify-content: start; align-items: center; }
+  #settings label span { text-align: right; }
+  input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--bright); }
+  input[type=text] { border: 1px solid var(--bevel); padding: 3px 6px; width: 30ch; max-width: 100%; }
+
+  @media (max-width: 860px) {
+    main { padding: 6px; grid-template-columns: 17ch 1fr;
+           grid-template-areas: "title title" "scores details" "message message" "commands commands" "party party" "settings settings"; }
+  }
   @media (max-width: 520px) {
-    main { padding: 6px; }
-    .columns { grid-template-columns: 14ch 1fr; }
     #details div { display: block; }
     #details dd { padding-left: 2ch; }
-    button { width: 100%; }
   }
 </style>
 </head>
 <body>
 <main>
-  <form id="settings" class="panel">
-    <label>level: <select id="level"></select></label>
-    <label>OA blend: <select id="oa-blend"></select></label>
-    <label>auto dual-class: <input type="checkbox" id="dual-class" checked></label>
-    <button id="generate" aria-keyshortcuts="C" disabled>Generate <u>C</u>haracter</button>
-  </form>
-  <article id="sheet" aria-live="polite" hidden>
-    <h1 id="title" class="panel"></h1>
-    <div class="columns">
-      <div class="panel">
-        <dl id="combat"></dl>
-        <dl id="abilities"></dl>
-      </div>
-      <dl id="details" class="panel"></dl>
-    </div>
-  </article>
-  <p id="message" class="panel" role="status">Press C to generate a character.</p>
+  <h1 id="title" class="panel">Loading...</h1>
+  <div id="scores" class="panel"><dl id="combat"></dl><dl id="attributes"></dl></div>
+  <dl id="details" class="panel"></dl>
+  <div id="party" class="panel"></div>
+  <p id="message" class="panel" role="status"></p>
+  <div id="settings" class="panel">
+    <label><span>OA blend:</span><select id="oa-blend"></select></label>
+    <label><span>auto dual-class:</span><input type="checkbox" id="dual-class"></label>
+    <label><span>level:</span><select id="level"></select></label>
+  </div>
+  <div id="commands" class="panel"></div>
 </main>
 <script>
 const get = id => document.getElementById(id);
+const DASH = '-';
+let state = null;       // the last screen the server sent
+let mode = 'normal';    // what the command bar is asking for: normal, name, order or dual-class
+let busy = false;
 
-function fillSelect(select, values, chosen) {
-  for (const value of values) select.add(new Option(value, value, false, value === chosen));
+function element(tag, properties = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), properties);
+  node.append(...children);
+  return node;
 }
 
-function fillList(list, rows) {               // rows = [[label, value], ...]
-  list.replaceChildren(...rows.map(([label, value]) => {
-    const row = document.createElement('div');
-    const dt = document.createElement('dt'), dd = document.createElement('dd');
-    dt.textContent = label + ':';
-    dd.textContent = value;
-    row.append(dt, dd);
-    return row;
-  }));
+// ----------------------------------------------------------------- server
+
+async function request(url, options) {
+  let response;
+  try {
+    response = await fetch(url, options);
+  } catch {
+    throw new Error("Can't reach the server. Start webapp.py in PyCharm, then reload this page.");
+  }
+  if (response.ok) return response.json();
+  const reply = await response.json().catch(() => ({}));
+  throw new Error(typeof reply.detail === 'string' ? reply.detail
+    : `That didn't work (error ${response.status}). The details are in PyCharm's Run window.`);
+}
+
+async function send(command, body = {}) {           // runs one command, then redraws the screen
+  if (busy) return false;
+  busy = true;
+  try {
+    state = await request('/api/' + command, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    mode = 'normal';
+    draw();
+    return true;
+  } catch (error) {
+    get('message').textContent = error.message;
+    return false;
+  } finally {
+    busy = false;
+  }
+}
+
+function setMode(newMode) {
+  mode = newMode;
+  draw();
+}
+
+// --------------------------------------------------------------- commands
+
+async function addMember() {                        // an unnamed character is asked for a name once added
+  if (await send('add-member') && !state.sheet.name) setMode('name');
+}
+
+function dualClass() {                              // a single option applies directly
+  const options = state.dual_class_options;
+  if (options.length === 1) send('dual-class', {destination: options[0]});
+  else setMode('dual-class');
+}
+
+function commands() {                               // [key, label, action]; the key is underlined in the label
+  const can = state.can, list = [['c', 'New Character', () => send('generate-character')],
+                                 ['n', 'Name', () => setMode('name')]];
+  if (can.add) list.push(['a', 'Add Member', addMember]);
+  if (can.remove) list.push(['r', 'Remove', () => send('remove-member')]);
+  if (can.drain) list.push(['d', 'Drain Level', () => send('drain-level')]);
+  if (can.award_xp) list.push(['x', 'Award 1000xp', () => send('award-xp')]);
+  if (state.dual_class_options.length) list.push(['u', 'Dual Class', dualClass]);
+  if (can.reorder) list.push(['o', 'Marching Order', () => setMode('order')]);
+  return list;
+}
+
+function pickSlot(position) {                       // a party number: choose a member, or its new place
+  if (position >= state.party.length) return;
+  send(mode === 'order' ? 'move-member' : 'select', {position});
+}
+
+// ---------------------------------------------------------------- drawing
+
+function commandButton([key, label, action]) {
+  const at = label.toLowerCase().indexOf(key);
+  const button = element('button', {type: 'button', onclick: action},
+    label.slice(0, at), element('u', {textContent: label[at]}), label.slice(at + 1));
+  button.setAttribute('aria-keyshortcuts', key);
+  button.dataset.key = 'command ' + key;
+  return button;
+}
+
+function fillList(list, rows) {                     // rows = [[label, value, extra nodes...], ...]
+  list.replaceChildren(...rows.map(([label, value, ...extra]) => element('div', {},
+    element('dt', {textContent: label + ':'}), element('dd', {textContent: value ?? DASH}), ...extra)));
+}
+
+function arrow(attribute, text, adjustment) {
+  const button = element('button', {type: 'button', textContent: text,
+    onclick: () => send('adjust-attribute', {attribute, adjustment})});
+  button.setAttribute('aria-label', `${adjustment > 0 ? 'Raise' : 'Lower'} ${attribute}`);
+  button.dataset.key = `${attribute} ${adjustment}`;
+  return button;
 }
 
 function height(inches) {
-  return `${Math.floor(inches / 12)}'` + (inches % 12 ? ` ${inches % 12}"` : '');
+  const feet = Math.floor(inches / 12), rest = Math.round(inches % 12 * 10) / 10;
+  return `${feet}'` + (rest ? ` ${rest}"` : '');
 }
 
-function showSheet(c) {
-  get('title').textContent = `${c.name ? c.name + ', ' : ''}${c.level} ${c.race} ${c.character_class}`;
+function drawSheet() {
+  const c = state.sheet, known = value => value !== null;
+  get('title').textContent = `${c.name}\n${[c.level, c.race, c.character_class].filter(known).join(' ')}`;
   fillList(get('combat'), [['HP', c.hp], ['AC', c.ac], ['TH', c.thac0]]);
-  fillList(get('abilities'), c.abilities.map(a => [a.name, a.score]));
-  const next = c.xp_to_next_level === null ? 'none'
-    : `${c.xp_to_next_level.toLocaleString()} xp to go (${c.next_level_class})`;
+  fillList(get('attributes'), c.attributes.map(a => [a.name, a.score,
+    ...(state.can.adjust ? [element('span', {}, arrow(a.name, '<', -1), arrow(a.name, '>', 1))] : [])]));
   fillList(get('details'), [
+    ['Level', c.level],
+    ['Class', c.character_class],
     ['Alignment', c.alignment],
     ['Gender', c.gender],
-    ['Age', `${c.age} (${c.age_category})`],
+    ['Age', `${c.age ?? DASH}${c.age_category ? ` (${c.age_category})` : ''}`],
     ['Size', `${height(c.height_inches)}, ${c.weight_lbs} lbs`],
     ['Movement', `${c.movement}"`],
     ['Damage', c.damage_bonus > 0 ? `+${c.damage_bonus}` : c.damage_bonus],
     ['Psionics', c.psionics],
-    ['XP', c.xp.toLocaleString()],
-    ['Next level', next],
+    ['XP', c.xp?.toLocaleString()],
+    ['Next level', known(c.xp_to_next_level)
+      ? `${c.xp_to_next_level.toLocaleString()} xp to go (${c.next_level_class})` : null],
   ]);
-  get('sheet').hidden = false;
 }
 
-async function request(url, settings) {
-  const response = await fetch(url, settings);
-  if (!response.ok) throw new Error(`the server answered with error ${response.status}`);
-  return response.json();
-}
-
-function showError(error) {
-  get('message').className = 'panel error';
-  get('message').textContent = error instanceof TypeError
-    ? "Can't reach the server. Start webapp.py in PyCharm, then reload this page."
-    : `No character was generated: ${error.message}. The details are in PyCharm's Run window.`;
-}
-
-get('settings').addEventListener('submit', async event => {
-  event.preventDefault();
-  get('generate').disabled = true;
-  try {
-    showSheet(await request('/api/generate-character', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        level: Number(get('level').value),
-        oa_blend: get('oa-blend').value,
-        dual_class: get('dual-class').checked,
-      }),
-    }));
-    get('message').className = 'panel';
-    get('message').textContent = 'Press C for another character.';
-  } catch (error) {
-    showError(error);
+function drawParty() {
+  const cells = values => values.map(value => element('span', {textContent: value}));
+  const rows = [element('div', {className: 'member heading'}, ...cells(['  Members', 'HP', 'AC', 'TH']))];
+  for (let i = 0; i < state.party_size; i++) {
+    const m = state.party[i];
+    if (!m) {
+      rows.push(element('div', {className: 'member empty'}, ...cells([i + 1])));
+      continue;
+    }
+    const name = element('span', {}, element('u', {textContent: i + 1}), `  ${m.name || '(unnamed)'}`);
+    const row = element('button', {type: 'button', onclick: () => pickSlot(i),
+      className: 'member' + (i === state.position ? ' selected' : '')}, name, ...cells([m.hp, m.ac, m.thac0]));
+    row.setAttribute('aria-keyshortcuts', i + 1);
+    row.dataset.key = `member ${i}`;
+    rows.push(row);
   }
-  get('generate').disabled = false;
+  get('party').replaceChildren(...rows);
+}
+
+function drawCommands() {
+  const bar = get('commands');
+  const cancel = element('button', {type: 'button', textContent: 'Cancel (Esc)', onclick: () => setMode('normal')});
+  if (mode === 'name') {
+    const input = element('input', {type: 'text', id: 'name', maxLength: 40, value: state.sheet.name, autocomplete: 'off'});
+    const accept = () => send('rename', {name: input.value});
+    input.addEventListener('keydown', event => { if (event.key === 'Enter') accept(); });
+    bar.replaceChildren(element('label', {htmlFor: 'name', textContent: 'Enter character name:'}), input,
+      element('button', {type: 'button', textContent: 'Accept (Enter)', onclick: accept}), cancel);
+    input.focus();
+    input.select();
+  } else if (mode === 'order') {
+    bar.replaceChildren(`Assign ${state.sheet.name || 'this character'}'s new position with a number key ` +
+      `(1 through ${state.party.length}), or click a slot.`, cancel);
+  } else if (mode === 'dual-class') {
+    bar.replaceChildren('Choose destination class:', ...state.dual_class_options.map(destination =>
+      element('button', {type: 'button', textContent: destination, onclick: () => send('dual-class', {destination})})), cancel);
+    bar.querySelector('button').focus();
+  } else {
+    bar.replaceChildren(...commands().map(commandButton));
+  }
+}
+
+function draw() {
+  const focused = document.activeElement?.dataset?.key;     // redrawing replaces the buttons, so put focus back
+  drawSheet();
+  drawParty();
+  get('level').value = state.settings.level;
+  get('oa-blend').value = state.settings.oa_blend;
+  get('dual-class').checked = state.settings.dual_class;
+  get('message').textContent = state.message;
+  drawCommands();
+  if (focused && mode !== 'name' && mode !== 'dual-class') {
+    [...document.querySelectorAll('[data-key]')].find(node => node.dataset.key === focused)?.focus();
+  }
+}
+
+// ----------------------------------------------------------------- set-up
+
+document.addEventListener('keydown', event => {
+  if (!state || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === 'Escape' && mode !== 'normal') return setMode('normal');
+  if (event.target.type === 'text' || mode === 'name') return;
+  if (/^[1-8]$/.test(event.key) && event.target.tagName !== 'SELECT' && mode !== 'dual-class') {
+    return pickSlot(Number(event.key) - 1);
+  }
+  if (mode !== 'normal') return;
+  const match = commands().find(([key]) => key === event.key.toLowerCase());
+  if (match) {
+    event.preventDefault();
+    match[2]();
+  }
 });
 
-document.addEventListener('keydown', event => {      // C generates, as in the desktop app
-  if (event.key.toLowerCase() !== 'c' || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
-  event.preventDefault();
-  get('generate').click();                           // does nothing while the button is disabled
-});
+get('level').addEventListener('change', event => send('settings', {level: Number(event.target.value)}));
+get('oa-blend').addEventListener('change', event => send('settings', {oa_blend: event.target.value}));
+get('dual-class').addEventListener('change', event => send('settings', {dual_class: event.target.checked}));
 
-request('/api/options').then(options => {
-  fillSelect(get('level'), options.levels);
-  fillSelect(get('oa-blend'), options.oa_blends, options.default_oa_blend);
-  get('generate').disabled = false;
-}).catch(showError);
+(async () => {
+  try {
+    const options = await request('/api/options');
+    for (const level of options.levels) get('level').add(new Option(level));
+    for (const blend of options.oa_blends) get('oa-blend').add(new Option(blend));
+    state = await request('/api/state');
+    draw();
+  } catch (error) {
+    get('title').textContent = '';
+    get('message').textContent = error.message;
+  }
+})();
 </script>
 </body>
 </html>

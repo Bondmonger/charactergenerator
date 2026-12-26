@@ -2959,72 +2959,174 @@ class TestDomainHeadlessness(unittest.TestCase):
 # ===========================================================================
 
 class TestWebApp(unittest.TestCase):
-    """The FastAPI server: page, options and character generation."""
+    """The FastAPI server: the page, and each command it can send."""
 
     def setUp(self):
         import selectclass
         import webapp
         from fastapi.testclient import TestClient
-        self.webapp = webapp
-        self.client = TestClient(webapp.app)
         self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+        self.webapp = webapp
+        self.session = webapp.Session()                 # a fresh party for every test
+        patcher = mock.patch.object(webapp, 'session', self.session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(webapp.app)
 
-    def generate(self, **settings):
-        return self.client.post('/api/generate-character', json=settings)
+    def send(self, command, expect=200, **body):
+        response = self.client.post('/api/' + command, json=body)
+        self.assertEqual(response.status_code, expect, response.text)
+        return response.json()
+
+    def select_unit(self, **kwargs):                    # puts a specific, unsaved unit on the sheet
+        import character
+        self.session.selected = character.Character(event_bus=self.session.event_bus, **kwargs)
+        return self.session.selected
+
+    def fill_party(self, *names):
+        for name in names:
+            self.send('generate-character')
+            self.send('add-member')
+            state = self.send('rename', name=name)
+        return state
+
+    # ---------------------------------------------------- page and settings
 
     def test_page_loads(self):
         response = self.client.get('/')
         self.assertEqual(response.status_code, 200)
         self.assertIn('text/html', response.headers['content-type'])
-        self.assertIn('Generate', response.text)
 
     def test_options_match_generationconfig(self):
         import generationconfig
         options = self.client.get('/api/options').json()
         self.assertEqual(options['levels'], generationconfig.LEVEL_OPTIONS)
         self.assertEqual(options['oa_blends'], list(generationconfig.OA_BLEND_OPTIONS))
-        self.assertEqual(options['default_oa_blend'], generationconfig.DEFAULT_OA_LABEL)
 
-    def test_settings_reach_the_service_layer(self):
+    def test_settings_are_kept_and_reach_the_service_layer(self):
         import gameservices
+        self.send('settings', level=7)
+        self.send('settings', oa_blend='50%', dual_class=False)
         with mock.patch.object(gameservices, 'generate_character',
                                wraps=gameservices.generate_character) as service:
-            response = self.generate(level=7, oa_blend='50%', dual_class=False)
-        self.assertEqual(response.status_code, 200)
+            state = self.send('generate-character')
         config = service.call_args.args[0]
         self.assertEqual((config.level, config.oa_blend_label, config.dual_class_enabled), (7, '50%', False))
+        self.assertEqual(state['settings'], {'level': 7, 'oa_blend': '50%', 'dual_class': False})
+
+    def test_bad_input_is_rejected(self):
+        for settings in ({'level': 0}, {'level': 17}, {'oa_blend': '3%'}):
+            self.send('settings', expect=422, **settings)
+        self.send('adjust-attribute', expect=422, attribute='Exc', adjustment=1)
+        self.send('adjust-attribute', expect=422, attribute='Str', adjustment=5)
+
+    # ------------------------------------------------------------ the sheet
 
     def test_sheet_matches_character(self):
         import character
         for level in range(1, 17):
             char = character.Character(level, auto_dual_class=True)
             sheet = self.webapp.character_sheet(char)
-            self.assertEqual(sheet['hp'], char.hp)
-            self.assertEqual(sheet['ac'], 10 + char.calculate_ac())
-            self.assertEqual(sheet['thac0'], 20 + char.calculate_thaco())
+            self.assertEqual((sheet['hp'], sheet['ac'], sheet['thac0']),
+                             (char.hp, 10 + char.calculate_ac(), 20 + char.calculate_thaco()))
             self.assertEqual(sheet['character_class'], char.display_class)
-            self.assertEqual(sheet['abilities'][0]['score'], char.display_strength())
-
-    def test_every_level_generates_without_internals(self):
-        for level in range(1, 17):
-            response = self.generate(level=level)
-            self.assertEqual(response.status_code, 200)
+            self.assertEqual(sheet['attributes'][0]['score'], char.display_strength())
             for internal in ('dual_class', 'hp_history', 'intended_class'):
-                self.assertNotIn(internal, response.json())
+                self.assertNotIn(internal, sheet)
 
-    def test_zero_level_character_has_a_sheet(self):
+    def test_zero_level_unit_is_shown_with_blanks(self):
+        self.select_unit(race='Human', classes=['0-level'])
+        state = self.client.get('/api/state').json()
+        self.assertEqual(state['sheet']['level'], '0')
+        self.assertIsNone(state['sheet']['xp_to_next_level'])
+        self.assertFalse(state['can']['adjust'] or state['can']['award_xp'])
+        self.send('adjust-attribute', expect=409, attribute='Con', adjustment=1)
+        self.send('award-xp', expect=409)
+
+    def test_every_kind_of_monster_can_be_shown(self):
+        import json
+        from mobstatblock import MobStatblock
+        path = os.path.join(PROJECT_ROOT, 'monsters.json')
+        with open(path, encoding='utf-8') as fh:
+            data = json.load(fh)
+        shown = 0
+        for family in data.values():
+            for entry in family.values():
+                if not entry['combat'].get('hit_dice'):
+                    continue                            # from_json() can't build these yet
+                self.session.selected = MobStatblock.from_json(entry)
+                sheet = self.client.get('/api/state').json()['sheet'] if shown < 25 else \
+                    self.webapp.character_sheet(self.session.selected)
+                self.assertIsNone(sheet['character_class'])
+                self.assertIsNone(sheet['attributes'][3]['score'])      # no monster has a Dex score
+                shown += 1
+        self.assertGreater(shown, 2000)
+
+    # ---------------------------------------------------- character commands
+
+    def test_rename(self):
+        self.assertEqual(self.send('rename', name=' Herman ')['sheet']['name'], 'Herman')
+        self.assertEqual(self.send('rename', name='Pete')['message'], 'Herman is now Pete')
+
+    def test_adjust_attribute(self):
+        char = self.select_unit(level=3, race='Human', classes=['Fighter'], attrib_list=[
+            {'Str': 12, 'Int': 12, 'Wis': 12, 'Dex': 12, 'Con': 12, 'Cha': 12, 'Com': 12, 'Exc': 0},
+            {'Str': 0, 'Int': 0, 'Wis': 0, 'Dex': 0, 'Con': 0, 'Cha': 0, 'Com': 0}])
+        before = char.attributes['Dex']
+        state = self.send('adjust-attribute', attribute='Dex', adjustment=1)
+        self.assertEqual(state['sheet']['attributes'][3], {'name': 'Dex', 'score': str(before + 1)})
+
+    def test_award_xp_and_drain_level(self):
+        self.send('settings', dual_class=False)
+        char = self.select_unit(level=1, race='Human', classes=['Thief'])
+        char.xp = 1000
+        state = self.send('award-xp')
+        self.assertEqual((state['sheet']['xp'], state['sheet']['level']), (2000, '2'))
+        self.assertEqual(state['message'], 'This character leveled up!')
+        self.assertEqual(self.send('drain-level')['sheet']['level'], '1')
+        state = self.send('drain-level')
+        self.assertEqual((state['sheet']['race'], state['sheet']['level']), ('Wight', None))
+        self.assertEqual(state['message'], 'This character has become a WIGHT!')
+        self.send('drain-level', expect=409)
+
+    def test_wight_with_exceptional_strength_can_be_shown(self):
+        char = self.select_unit(race='Human', classes=['Fighter'])
+        char.attributes['Str'], char.attributes['Exc'] = 18, 72
+        self.assertEqual(self.client.get('/api/state').json()['sheet']['damage_bonus'], 3)
+        char.wightify()
+        self.assertEqual(self.client.get('/api/state').json()['sheet']['damage_bonus'], 0)
+
+    def test_dual_class_only_accepts_offered_classes(self):
         import character
-        import gameservices
-        zero = character.Character(1, race='Human', classes=['0-level'])
-        with mock.patch.object(gameservices, 'generate_character', return_value=zero):
-            response = self.generate()
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['level'], '0')
-        self.assertIsNone(response.json()['xp_to_next_level'])
+        char = self.select_unit(level=4, race='Human', classes=['Fighter'])
+        with mock.patch.object(character.Character, 'interactive_dual_class_options', return_value=['Thief', 'Cleric']):
+            self.assertEqual(self.client.get('/api/state').json()['dual_class_options'], ['Thief', 'Cleric'])
+            self.send('dual-class', expect=409, destination='Monk')
+            self.assertIsNone(char.dual_class)
+            state = self.send('dual-class', destination='Thief')
+        self.assertEqual(char.dual_class['original'], 'Fighter')
+        self.assertIn('transitions to Thief', state['message'])
 
-    def test_bad_settings_are_rejected(self):
-        for settings in ({'level': 0}, {'level': 17}, {'oa_blend': '3%'}):
-            self.assertEqual(self.generate(**settings).status_code, 422, settings)
+    # -------------------------------------------------------- party commands
+
+    def test_party_add_select_move_remove(self):
+        state = self.fill_party('Ann', 'Bob', 'Cat')
+        self.assertEqual([m['name'] for m in state['party']], ['Ann', 'Bob', 'Cat'])
+        self.assertEqual(state['position'], 2)
+        self.send('add-member', expect=409)             # already a member
+        state = self.send('move-member', position=0)
+        self.assertEqual([m['name'] for m in state['party']], ['Cat', 'Ann', 'Bob'])
+        self.assertEqual(self.send('select', position=1)['sheet']['name'], 'Ann')
+        state = self.send('remove-member')
+        self.assertEqual([m['name'] for m in state['party']], ['Cat', 'Bob'])
+        self.assertIsNone(state['position'])            # a new character is on the sheet
+        self.send('select', expect=409, position=5)
+
+    def test_party_holds_eight(self):
+        self.fill_party(*'ABCDEFGH')
+        state = self.send('generate-character')
+        self.assertFalse(state['can']['add'])
+        self.send('add-member', expect=409)
 
 
 # ===========================================================================

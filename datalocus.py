@@ -328,7 +328,7 @@ def str_damagebonus(strength, exceptional, str_disp, multiplier):
         with open(get_resource_path('excstr.csv')) as excbonus:
             for row in csv.reader(excbonus):
                 if exceptional > int(row[0]):
-                    str_dmg = (row[2]) * multiplier
+                    str_dmg = int(row[2]) * multiplier
     else:                                               # ...then calculates for non-exceptional str
         with open(get_resource_path('attributevalues.csv')) as strbonus:
             for line in csv.reader(strbonus):
