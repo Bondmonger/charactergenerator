@@ -8,7 +8,7 @@
   /* Fixed-width text on black in beveled panels, after the desktop chargen and the Gold Box games.
      To try another font, put its name first in the --font list. */
   :root { --font: Consolas, "Cascadia Mono", "Courier New", monospace;
-          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --bevel: #8a8a8a; }
+          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #6699ff; --bevel: #8a8a8a; }
   * { box-sizing: border-box; }
   html { scrollbar-gutter: stable; }     /* nothing shifts when a scrollbar appears */
   body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
@@ -46,9 +46,10 @@
   #details dt { width: 11ch; flex: none; }
   #details dd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }     /* one line each, so rows never move */
 
-  /* Buttons are plain text, as in the desktop app; the hotkey letter is underlined and green */
+  /* Buttons are plain text, as in the desktop app; the hotkey letter is underlined and colored */
   button { border: 0; padding: 0 2px; cursor: pointer; text-align: left; }
-  button u { color: var(--green); }
+  button u { color: var(--green); }             /* green goes somewhere: another screen, a party member, a slot */
+  button.action u { color: var(--blue); }       /* blue does something here */
   button:hover, .selected { background: var(--bright); color: var(--black); }
   button:hover u, .selected u { color: inherit; }
   .unavailable { visibility: hidden; }      /* keeps its place, so the others don't slide */
@@ -389,13 +390,13 @@ function pickNumber(index) {                        // number keys 1-8
 
 // ---------------------------------------------------------------- drawing
 
-function commandButton([key, label, action]) {
+function commandButton([key, label, action, kind]) {
   const [before, after] = label.split('_');
   const button = element('button', {type: 'button', onclick: action},
     before, element('u', {textContent: after[0]}), after.slice(1));
   button.setAttribute('aria-keyshortcuts', key);
   button.dataset.key = 'command ' + key;
-  button.className = action ? 'command' : 'command unavailable';
+  button.className = `command${kind === 'view' ? '' : ' action'}${action ? '' : ' unavailable'}`;
   return button;
 }
 
