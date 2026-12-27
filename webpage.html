@@ -16,8 +16,9 @@
   [hidden] { display: none !important; }
   #sheet-screen { display: grid; grid-template-columns: 18ch minmax(54ch, 1fr) minmax(38ch, 44ch); grid-template-rows: auto 1fr auto;
                   grid-template-areas: "title title party" "scores details party" "scores details settings"; }
-  #full-top { display: grid; grid-template-columns: 1fr 1fr; }
+  #full-top { display: grid; grid-template-columns: 1fr 22ch 1fr; }      /* settings, actions, pie: as on the desktop */
   #full-top > div { grid-area: auto; }
+  #full-actions { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 1em; }
   .panel { border: 4px ridge var(--bevel); padding: 6px 10px; min-width: 0; }
   select, input, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
   :focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
@@ -45,8 +46,8 @@
   button u { color: var(--green); }
   button:hover, .selected { background: var(--bright); color: var(--black); }
   button:hover u, .selected u { color: inherit; }
-  #commands button { padding: 4px; white-space: pre; }
-  #commands .unavailable { visibility: hidden; }      /* keeps its place, so the others don't slide */
+  #commands button, #full-actions button { padding: 4px; white-space: pre; }
+  .unavailable { visibility: hidden; }      /* keeps its place, so the others don't slide */
   #scores button { padding: 0 3px; color: var(--text); }
   #scores button:hover { color: var(--black); }
 
@@ -112,8 +113,8 @@
     </div>
   </section>
   <section id="full-screen" hidden>
-    <div class="panel">Generate Full Party</div>
-    <div id="full-top"><div id="archetypes" class="panel"></div></div>
+    <div class="panel">Party Maker</div>
+    <div id="full-top"><div id="full-actions" class="panel"></div><div id="archetypes" class="panel"></div></div>
   </section>
   <section id="expanded-screen" hidden>
     <div class="panel">Expanded Party</div>
@@ -130,7 +131,7 @@
 const get = id => document.getElementById(id);
 const DASH = '-';
 let state = null;       // the last state the server sent
-let screen = 'sheet';   // sheet, expanded (party), full (party generation) or slots (save, load and delete)
+let screen = 'sheet';   // sheet, expanded (party), full (Party Maker) or slots (save, load and delete)
 let mode = 'normal';    // what the command bar is asking for: normal, name, order, dual-class or confirm
 let saves = [];         // the save slots, as last listed by the server
 let slotAction = '';    // what picking a save slot does: save, load or delete
@@ -204,12 +205,6 @@ function dualClass() {                              // a single option applies d
   else setMode('dual-class');
 }
 
-function generateParty() {                          // replaces the party, so ask if it has unsaved changes
-  const generate = () => send('generate-party');
-  if (state.unsaved) confirmFirst('Replace the current party? It has changes that aren\'t saved.', generate);
-  else generate();
-}
-
 async function openSlots(action) {
   try {
     saves = await request('/api/saves');
@@ -236,6 +231,7 @@ function pickSaveSlot(index) {
 
 // Each command is [key, label, action].  An underscore marks the letter to underline.  A command that isn't
 // available right now has false for its action: it's hidden but keeps its place, so the others don't slide.
+// A fourth item names the panel to put it in, if not the command bar.
 function commands() {
   const can = state.can, members = state.party.length;
   if (screen === 'slots') return [['b', '_Back', () => show('expanded')]];
@@ -244,10 +240,11 @@ function commands() {
     ['l', '_Load Party', () => openSlots('load')],
     ['d', '_Delete a Save', () => openSlots('delete')],
     ['o', 'S_ort Party', members > 1 && (() => send('sort-party'))],
-    ['f', '_Full Party', () => show('full')],
+    ['m', 'Party _Maker', () => show('full')],
     ['c', '_Character Sheet', () => show('sheet')]];
   if (screen === 'full') return [
-    ['g', '_Generate Party', generateParty],
+    ['g', '_Generate Party', () => send('generate-party'), 'full-actions'],     // never asks first: a sandbox (owner ruling)
+    ['o', 'S_ort Party', members > 1 && (() => send('sort-party')), 'full-actions'],
     ['p', 'Expanded _Party', () => show('expanded')],
     ['c', '_Character Sheet', () => show('sheet')]];
   return [
@@ -258,7 +255,7 @@ function commands() {
     ['d', '_Drain Level', can.drain && (() => send('drain-level'))],
     ['x', 'Award 1000_xp', can.award_xp && (() => send('award-xp'))],
     ['p', 'Expanded _Party', () => show('expanded')],
-    ['f', '_Full Party', () => show('full')],
+    ['m', 'Party _Maker', () => show('full')],
     ['o', 'Marching _Order', can.reorder && (() => setMode('order'))],
     ['u', 'D_ual Class', state.dual_class_options.length > 0 && dualClass]];
 }
@@ -404,6 +401,7 @@ function drawSlots() {
 }
 
 function drawCommands() {
+  get('full-actions').replaceChildren(...commands().filter(([, , , panel]) => panel === 'full-actions').map(commandButton));
   const bar = get('commands');
   const cancel = element('button', {type: 'button', textContent: 'Cancel (Esc)', onclick: () => setMode('normal')});
   if (mode === 'name') {
@@ -425,7 +423,7 @@ function drawCommands() {
     const answer = (label, action) => commandButton([label[1].toLowerCase(), label, action]);
     bar.replaceChildren(question.text, answer('_Yes', question.action), answer('_No', () => setMode('normal')));
   } else {
-    bar.replaceChildren(...commands().map(commandButton));
+    bar.replaceChildren(...commands().filter(([, , , panel]) => !panel).map(commandButton));
   }
 }
 

@@ -3154,7 +3154,7 @@ class TestWebApp(unittest.TestCase):
 
     def test_sort_party_matches_party_model(self):
         self.send('generate-party')
-        self.send('sort-party')
+        self.assertFalse(self.send('sort-party')['unsaved'])     # so re-rolling a sorted party doesn't ask first
         values = [c.hp * (25 - (10 + c.calculate_ac())) / 15 for c in self.session.party]
         self.assertEqual(values, sorted(values, reverse=True))
 

@@ -381,7 +381,7 @@ def sort_party():
     def action():
         session.party.sort_by_combat_value()
         session.message = 'The party has been sorted by combat value'
-    return command(action, changes_party=True)
+    return command(action)                              # not an unsaved change: sorting again costs nothing
 
 
 @app.post('/api/generate-party')
