@@ -10,23 +10,27 @@
   :root { --font: Consolas, "Cascadia Mono", "Courier New", monospace;
           --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --bevel: #8a8a8a; }
   * { box-sizing: border-box; }
+  html { scrollbar-gutter: stable; }     /* nothing shifts when a scrollbar appears */
   body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
-  main { max-width: 1100px; margin: 0 auto; padding: 12px;
-         display: grid; grid-template-columns: 18ch 1fr 44ch; grid-template-areas:
-           "title title party" "scores details party" "message message settings" "commands commands commands"; }
+  main { max-width: 1240px; margin: 0 auto; padding: 12px; }
+  [hidden] { display: none !important; }
+  #sheet-screen { display: grid; grid-template-columns: 18ch minmax(54ch, 1fr) minmax(38ch, 44ch); grid-template-rows: auto 1fr auto;
+                  grid-template-areas: "title title party" "scores details party" "scores details settings"; }
+  #full-top { display: grid; grid-template-columns: 1fr 1fr; }
+  #full-top > div { grid-area: auto; }
   .panel { border: 4px ridge var(--bevel); padding: 6px 10px; min-width: 0; }
   select, input, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
   :focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
   dl, dd, h1, p { margin: 0; }
 
-  #title { grid-area: title; font-size: inherit; font-weight: normal; color: var(--bright); min-height: 3.4em;
+  #title { grid-area: title; font-size: inherit; font-weight: normal; color: var(--bright); min-height: calc(2.5em + 20px);
            white-space: pre-line; overflow-wrap: anywhere; }
   #scores { grid-area: scores; }
   #details { grid-area: details; }
   #party { grid-area: party; }
   #settings { grid-area: settings; display: grid; gap: 4px; }
-  #message { grid-area: message; }
-  #commands { grid-area: commands; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 3ch; min-height: 44px; }
+  #message { min-height: calc(1.25em + 20px); }      /* 20px = the panel's own border and padding */
+  #commands { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 2ch; min-height: 44px; }
 
   dl div { display: flex; gap: 1ch; }
   dd { color: var(--bright); }
@@ -34,13 +38,15 @@
   #scores dt { width: 4ch; }
   #scores dd { min-width: 5ch; }
   #details dt { width: 11ch; flex: none; }
+  #details dd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }     /* one line each, so rows never move */
 
   /* Buttons are plain text, as in the desktop app; the hotkey letter is underlined and green */
   button { border: 0; padding: 0 2px; cursor: pointer; text-align: left; }
   button u { color: var(--green); }
   button:hover, .selected { background: var(--bright); color: var(--black); }
   button:hover u, .selected u { color: inherit; }
-  #commands button { padding: 4px 6px; }
+  #commands button { padding: 4px; white-space: pre; }
+  #commands .unavailable { visibility: hidden; }      /* keeps its place, so the others don't slide */
   #scores button { padding: 0 3px; color: var(--text); }
   #scores button:hover { color: var(--black); }
 
@@ -49,41 +55,86 @@
   .member span + span { text-align: right; }
   .empty, .heading { color: var(--text); }
 
+  /* Expanded party table, archetype pie and save slots */
+  #roster { overflow-x: auto; }
+  /* Column widths are fixed, sized to the longest values the game produces, so they never move when
+     the party changes.  The name column takes what's left. */
+  table { border-collapse: collapse; table-layout: fixed; width: 100%; min-width: 123ch; white-space: nowrap; }
+  th { font-weight: normal; color: var(--text); text-align: left; }
+  th, td { padding: 0 1ch; overflow: hidden; text-overflow: ellipsis; }
+  td { color: var(--bright); }
+  .number { text-align: right; }
+  tr.empty span { color: var(--text); padding: 0 2px; }
+  #archetypes { display: flex; align-items: center; gap: 4ch; }
+  #pie { width: 112px; height: 112px; border-radius: 50%; flex: none; }
+  .key { display: flex; align-items: center; gap: 1ch; }
+  .key i { width: 5ch; height: .8em; }
+  .slots { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .slots button { min-height: 5.5em; border: 4px ridge var(--bevel); padding: 6px 10px; white-space: pre-line; vertical-align: top; }
+  .slots button:disabled { color: #8a8a8a; background: var(--black); cursor: default; }
+  .slots button:disabled u { color: inherit; }
+
   select { border: 1px solid var(--bevel); padding: 1px 4px; }
-  #settings label { display: grid; grid-template-columns: 16ch auto; gap: 1ch; justify-content: start; align-items: center; }
-  #settings label span { text-align: right; }
+  #settings label, .setting { display: grid; grid-template-columns: 16ch auto; gap: 1ch; justify-content: start; align-items: center; }
+  #settings label span, .setting > span:first-child { text-align: right; }
   input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--bright); }
   input[type=text] { border: 1px solid var(--bevel); padding: 3px 6px; width: 30ch; max-width: 100%; }
 
-  @media (max-width: 860px) {
-    main { padding: 6px; grid-template-columns: 17ch 1fr;
-           grid-template-areas: "title title" "scores details" "message message" "commands commands" "party party" "settings settings"; }
+  @media (max-width: 1100px) {
+    main { padding: 6px; }
+    #sheet-screen { grid-template-columns: 18ch 1fr; grid-template-rows: none;
+                    grid-template-areas: "title title" "scores details" "party party" "settings settings"; }
+    #full-top { grid-template-columns: 1fr; }
+    .slots { grid-template-columns: repeat(2, 1fr); }
   }
-  @media (max-width: 520px) {
-    #details div { display: block; }
-    #details dd { padding-left: 2ch; }
+  @media (max-width: 720px) {
+    body { font-size: 14px; }
+    #sheet-screen { grid-template-columns: 1fr; grid-template-areas: "title" "scores" "details" "party" "settings"; }
+    #title { min-height: calc(3.75em + 20px); }      /* room for the longest race and class to wrap */
+    #message { min-height: calc(2.5em + 20px); }
+    #scores { display: flex; gap: 6ch; }
   }
 </style>
 </head>
 <body>
 <main>
-  <h1 id="title" class="panel">Loading...</h1>
-  <div id="scores" class="panel"><dl id="combat"></dl><dl id="attributes"></dl></div>
-  <dl id="details" class="panel"></dl>
-  <div id="party" class="panel"></div>
+  <section id="sheet-screen">
+    <h1 id="title" class="panel">Loading...</h1>
+    <div id="scores" class="panel"><dl id="combat"></dl><dl id="attributes"></dl></div>
+    <dl id="details" class="panel"></dl>
+    <div id="party" class="panel"></div>
+    <div id="settings" class="panel">
+      <div id="level-range" class="setting"><span>level range:</span><span class="range"><select id="min-level" aria-label="Lowest level"></select>
+        to <select id="max-level" aria-label="Highest level"></select></span></div>
+      <label><span>OA blend:</span><select id="oa-blend"></select></label>
+      <label><span>auto dual-class:</span><input type="checkbox" id="dual-class"></label>
+      <label id="single-level"><span>level:</span><select id="level"></select></label>
+    </div>
+  </section>
+  <section id="full-screen" hidden>
+    <div class="panel">Generate Full Party</div>
+    <div id="full-top"><div id="archetypes" class="panel"></div></div>
+  </section>
+  <section id="expanded-screen" hidden>
+    <div class="panel">Expanded Party</div>
+  </section>
+  <div id="roster" class="panel" hidden></div>
+  <section id="slots-screen" hidden>
+    <div id="slots-title" class="panel"></div>
+    <div id="slots" class="slots"></div>
+  </section>
   <p id="message" class="panel" role="status"></p>
-  <div id="settings" class="panel">
-    <label><span>OA blend:</span><select id="oa-blend"></select></label>
-    <label><span>auto dual-class:</span><input type="checkbox" id="dual-class"></label>
-    <label><span>level:</span><select id="level"></select></label>
-  </div>
   <div id="commands" class="panel"></div>
 </main>
 <script>
 const get = id => document.getElementById(id);
 const DASH = '-';
-let state = null;       // the last screen the server sent
-let mode = 'normal';    // what the command bar is asking for: normal, name, order or dual-class
+let state = null;       // the last state the server sent
+let screen = 'sheet';   // sheet, expanded (party), full (party generation) or slots (save, load and delete)
+let mode = 'normal';    // what the command bar is asking for: normal, name, order, dual-class or confirm
+let saves = [];         // the save slots, as last listed by the server
+let slotAction = '';    // what picking a save slot does: save, load or delete
+let question = null;    // in confirm mode: {text, action}
 let busy = false;
 
 function element(tag, properties = {}, ...children) {
@@ -129,6 +180,18 @@ function setMode(newMode) {
   draw();
 }
 
+function show(newScreen) {
+  screen = newScreen;
+  mode = 'normal';
+  state.message = '';
+  draw();
+}
+
+function confirmFirst(text, action) {               // asks Yes or No in the command bar
+  question = {text, action};
+  setMode('confirm');
+}
+
 // --------------------------------------------------------------- commands
 
 async function addMember() {                        // an unnamed character is asked for a name once added
@@ -141,31 +204,84 @@ function dualClass() {                              // a single option applies d
   else setMode('dual-class');
 }
 
-function commands() {                               // [key, label, action]; the key is underlined in the label
-  const can = state.can, list = [['c', 'New Character', () => send('generate-character')],
-                                 ['n', 'Name', () => setMode('name')]];
-  if (can.add) list.push(['a', 'Add Member', addMember]);
-  if (can.remove) list.push(['r', 'Remove', () => send('remove-member')]);
-  if (can.drain) list.push(['d', 'Drain Level', () => send('drain-level')]);
-  if (can.award_xp) list.push(['x', 'Award 1000xp', () => send('award-xp')]);
-  if (state.dual_class_options.length) list.push(['u', 'Dual Class', dualClass]);
-  if (can.reorder) list.push(['o', 'Marching Order', () => setMode('order')]);
-  return list;
+function generateParty() {                          // replaces the party, so ask if it has unsaved changes
+  const generate = () => send('generate-party');
+  if (state.unsaved) confirmFirst('Replace the current party? It has changes that aren\'t saved.', generate);
+  else generate();
 }
 
-function pickSlot(position) {                       // a party number: choose a member, or its new place
+async function openSlots(action) {
+  try {
+    saves = await request('/api/saves');
+    slotAction = action;
+    show('slots');
+  } catch (error) {
+    get('message').textContent = error.message;
+  }
+}
+
+function pickSaveSlot(index) {
+  const slot = saves[index], body = {slot: index + 1};
+  if (slotAction !== 'save' && !slot.saved) return;
+  const act = async () => { if (await send(`${slotAction}-${slotAction === 'delete' ? 'save' : 'party'}`, body)) {
+    screen = 'expanded';                            // back to the party, as in the desktop app
+    draw();
+  } };
+  if (slotAction === 'save' && slot.saved) confirmFirst(`Overwrite the existing save in ${slot.name}?`, act);
+  else if (slotAction === 'delete') confirmFirst(`Delete the existing save in ${slot.name}?`, act);
+  else if (slotAction === 'load' && state.unsaved) {
+    confirmFirst(`Load ${slot.name}? The current party has changes that aren't saved.`, act);
+  } else act();
+}
+
+// Each command is [key, label, action].  An underscore marks the letter to underline.  A command that isn't
+// available right now has false for its action: it's hidden but keeps its place, so the others don't slide.
+function commands() {
+  const can = state.can, members = state.party.length;
+  if (screen === 'slots') return [['b', '_Back', () => show('expanded')]];
+  if (screen === 'expanded') return [
+    ['s', '_Save Party', members > 0 && (() => openSlots('save'))],
+    ['l', '_Load Party', () => openSlots('load')],
+    ['d', '_Delete a Save', () => openSlots('delete')],
+    ['o', 'S_ort Party', members > 1 && (() => send('sort-party'))],
+    ['f', '_Full Party', () => show('full')],
+    ['c', '_Character Sheet', () => show('sheet')]];
+  if (screen === 'full') return [
+    ['g', '_Generate Party', generateParty],
+    ['p', 'Expanded _Party', () => show('expanded')],
+    ['c', '_Character Sheet', () => show('sheet')]];
+  return [
+    ['c', 'New _Character', () => send('generate-character')],
+    ['n', '_Name', () => setMode('name')],
+    can.remove ? ['r', '_Remove    ', () => send('remove-member')]          // padded to the length of Add Member
+               : ['a', '_Add Member', can.add && addMember],
+    ['d', '_Drain Level', can.drain && (() => send('drain-level'))],
+    ['x', 'Award 1000_xp', can.award_xp && (() => send('award-xp'))],
+    ['p', 'Expanded _Party', () => show('expanded')],
+    ['f', '_Full Party', () => show('full')],
+    ['o', 'Marching _Order', can.reorder && (() => setMode('order'))],
+    ['u', 'D_ual Class', state.dual_class_options.length > 0 && dualClass]];
+}
+
+async function pickMember(position) {               // a party number: choose a member, or its new place
   if (position >= state.party.length) return;
-  send(mode === 'order' ? 'move-member' : 'select', {position});
+  if (await send(mode === 'order' ? 'move-member' : 'select', {position}) && screen !== 'sheet') show('sheet');
+}
+
+function pickNumber(index) {                        // number keys 1-8
+  if (screen === 'slots') pickSaveSlot(index);
+  else pickMember(index);
 }
 
 // ---------------------------------------------------------------- drawing
 
 function commandButton([key, label, action]) {
-  const at = label.toLowerCase().indexOf(key);
+  const [before, after] = label.split('_');
   const button = element('button', {type: 'button', onclick: action},
-    label.slice(0, at), element('u', {textContent: label[at]}), label.slice(at + 1));
+    before, element('u', {textContent: after[0]}), after.slice(1));
   button.setAttribute('aria-keyshortcuts', key);
   button.dataset.key = 'command ' + key;
+  if (!action) button.className = 'unavailable';
   return button;
 }
 
@@ -219,13 +335,72 @@ function drawParty() {
       continue;
     }
     const name = element('span', {}, element('u', {textContent: i + 1}), `  ${m.name || '(unnamed)'}`);
-    const row = element('button', {type: 'button', onclick: () => pickSlot(i),
+    const row = element('button', {type: 'button', onclick: () => pickMember(i),
       className: 'member' + (i === state.position ? ' selected' : '')}, name, ...cells([m.hp, m.ac, m.thac0]));
     row.setAttribute('aria-keyshortcuts', i + 1);
     row.dataset.key = `member ${i}`;
     rows.push(row);
   }
   get('party').replaceChildren(...rows);
+}
+
+function drawRoster() {                             // the expanded party table
+  const widths = {Name: '', Race: '25ch', Level: '10ch', Alignment: '17ch', Class: '28ch',     // each includes 2ch padding
+                  HP: '6ch', AC: '5ch', TH: '5ch', Dmg: '6ch', MV: '6ch'};
+  const columns = Object.keys(widths);
+  const cell = (tag, value, column) => element(tag, {textContent: value ?? DASH, className: column > 4 ? 'number' : ''});
+  const sizes = element('colgroup', {}, ...columns.map(name => {
+    const col = element('col');
+    col.style.width = widths[name];
+    return col;
+  }));
+  const head = element('tr', {}, ...columns.map((name, i) => cell('th', name, i)));
+  const rows = Array.from({length: state.party_size}, (_, i) => {       // always eight rows, so the height stays put too
+    const m = state.party[i];
+    if (!m) return element('tr', {className: 'empty'}, element('td', {}, element('span', {textContent: i + 1})),
+      ...columns.slice(1).map(() => element('td')));
+    const name = element('button', {type: 'button', title: m.name, onclick: () => pickMember(i)},
+      element('u', {textContent: i + 1}), `  ${m.name || '(unnamed)'}`);
+    name.dataset.key = `roster ${i}`;
+    const damage = m.damage_bonus > 0 ? `+${m.damage_bonus}` : m.damage_bonus;
+    return element('tr', {}, element('td', {}, name), ...[m.race, m.level, m.alignment, m.character_class,
+      m.hp, m.ac, m.thac0, damage, `${m.movement}"`].map((value, j) => cell('td', value, j + 1)));
+  });
+  get('roster').replaceChildren(element('table', {}, sizes, element('thead', {}, head), element('tbody', {}, ...rows)));
+}
+
+function drawArchetypes() {                         // the pie shows proportions only: no counts (owner ruling)
+  const colors = {'Cleric': '#5B9BD5', 'Fighter': '#FFC000', 'Magic User': '#C00000', 'Thief': '#70AD47'};
+  const colorOf = name => colors[name] ?? '#8a8a8a';
+  const total = state.archetypes.reduce((sum, a) => sum + a.count, 0);
+  const legend = element('div', {}, ...state.archetypes.map(({name}) => {
+    const swatch = element('i');
+    swatch.style.background = colorOf(name);
+    return element('div', {className: 'key'}, swatch, name);
+  }));
+  let end = 0;
+  const slices = state.archetypes.map(({name, count}) => {
+    const start = end;
+    end += count / total * 100;
+    return `${colorOf(name)} ${start}% ${end}%`;
+  });
+  const pie = element('div', {id: 'pie'});
+  if (total) pie.style.background = `conic-gradient(${slices.join(', ')})`;
+  else pie.style.border = '1px solid #8a8a8a';       // an empty outline until there's a party
+  pie.setAttribute('role', 'img');
+  pie.setAttribute('aria-label', 'Pie chart of the party by archetype');
+  get('archetypes').replaceChildren(pie, legend);
+}
+
+function drawSlots() {
+  const titles = {save: 'Save Party: choose a slot', load: 'Load Party: choose a slot', delete: 'Delete a Save: choose a slot'};
+  get('slots-title').textContent = titles[slotAction];
+  get('slots').replaceChildren(...saves.map((slot, i) => {
+    const button = element('button', {type: 'button', onclick: () => pickSaveSlot(i),
+      disabled: slotAction !== 'save' && !slot.saved}, 'Slot ', element('u', {textContent: i + 1}), `\n${slot.saved ?? '<empty>'}`);
+    button.dataset.key = `slot ${i}`;
+    return button;
+  }));
 }
 
 function drawCommands() {
@@ -246,6 +421,9 @@ function drawCommands() {
     bar.replaceChildren('Choose destination class:', ...state.dual_class_options.map(destination =>
       element('button', {type: 'button', textContent: destination, onclick: () => send('dual-class', {destination})})), cancel);
     bar.querySelector('button').focus();
+  } else if (mode === 'confirm') {
+    const answer = (label, action) => commandButton([label[1].toLowerCase(), label, action]);
+    bar.replaceChildren(question.text, answer('_Yes', question.action), answer('_No', () => setMode('normal')));
   } else {
     bar.replaceChildren(...commands().map(commandButton));
   }
@@ -253,12 +431,22 @@ function drawCommands() {
 
 function draw() {
   const focused = document.activeElement?.dataset?.key;     // redrawing replaces the buttons, so put focus back
-  drawSheet();
-  drawParty();
+  for (const name of ['sheet', 'expanded', 'full', 'slots']) get(name + '-screen').hidden = screen !== name;
+  get('roster').hidden = screen !== 'expanded' && screen !== 'full';
+  get(screen === 'full' ? 'full-top' : 'sheet-screen').prepend(get('settings'));    // the two screens share one settings panel
+  get('level-range').hidden = screen !== 'full';
+  get('single-level').hidden = screen === 'full';
+  if (screen === 'sheet') { drawSheet(); drawParty(); }
+  if (screen === 'expanded' || screen === 'full') drawRoster();
+  if (screen === 'full') drawArchetypes();
+  if (screen === 'slots') drawSlots();
   get('level').value = state.settings.level;
+  get('min-level').value = state.settings.min_level;
+  get('max-level').value = state.settings.max_level;
   get('oa-blend').value = state.settings.oa_blend;
   get('dual-class').checked = state.settings.dual_class;
-  get('message').textContent = state.message;
+  const hint = state.party.length ? '' : {full: 'No party yet. Press G to generate one.', expanded: 'The party is empty.'}[screen];
+  get('message').textContent = state.message || hint || '';
   drawCommands();
   if (focused && mode !== 'name' && mode !== 'dual-class') {
     [...document.querySelectorAll('[data-key]')].find(node => node.dataset.key === focused)?.focus();
@@ -271,25 +459,33 @@ document.addEventListener('keydown', event => {
   if (!state || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === 'Escape' && mode !== 'normal') return setMode('normal');
   if (event.target.type === 'text' || mode === 'name') return;
+  if (mode === 'confirm') {
+    if (event.key.toLowerCase() === 'y') question.action();
+    if (event.key.toLowerCase() === 'n') setMode('normal');
+    return;
+  }
   if (/^[1-8]$/.test(event.key) && event.target.tagName !== 'SELECT' && mode !== 'dual-class') {
-    return pickSlot(Number(event.key) - 1);
+    return pickNumber(Number(event.key) - 1);
   }
   if (mode !== 'normal') return;
+  if (event.key === 'Escape' && screen !== 'sheet') return show(screen === 'slots' ? 'expanded' : 'sheet');
   const match = commands().find(([key]) => key === event.key.toLowerCase());
-  if (match) {
+  if (match?.[2]) {
     event.preventDefault();
     match[2]();
   }
 });
 
 get('level').addEventListener('change', event => send('settings', {level: Number(event.target.value)}));
+get('min-level').addEventListener('change', event => send('settings', {min_level: Number(event.target.value)}));
+get('max-level').addEventListener('change', event => send('settings', {max_level: Number(event.target.value)}));
 get('oa-blend').addEventListener('change', event => send('settings', {oa_blend: event.target.value}));
 get('dual-class').addEventListener('change', event => send('settings', {dual_class: event.target.checked}));
 
 (async () => {
   try {
     const options = await request('/api/options');
-    for (const level of options.levels) get('level').add(new Option(level));
+    for (const id of ['level', 'min-level', 'max-level']) for (const level of options.levels) get(id).add(new Option(level));
     for (const blend of options.oa_blends) get('oa-blend').add(new Option(blend));
     state = await request('/api/state');
     draw();

@@ -2971,6 +2971,11 @@ class TestWebApp(unittest.TestCase):
         patcher = mock.patch.object(webapp, 'session', self.session)
         patcher.start()
         self.addCleanup(patcher.stop)
+        folder = tempfile.TemporaryDirectory()          # never the real save folder
+        self.addCleanup(folder.cleanup)
+        patcher = mock.patch.object(webapp, 'SAVE_FOLDER', folder.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.client = TestClient(webapp.app)
 
     def send(self, command, expect=200, **body):
@@ -3012,7 +3017,8 @@ class TestWebApp(unittest.TestCase):
             state = self.send('generate-character')
         config = service.call_args.args[0]
         self.assertEqual((config.level, config.oa_blend_label, config.dual_class_enabled), (7, '50%', False))
-        self.assertEqual(state['settings'], {'level': 7, 'oa_blend': '50%', 'dual_class': False})
+        self.assertEqual(state['settings'], {'level': 7, 'oa_blend': '50%', 'dual_class': False,
+                                             'min_level': 1, 'max_level': 1})
 
     def test_bad_input_is_rejected(self):
         for settings in ({'level': 0}, {'level': 17}, {'oa_blend': '3%'}):
@@ -3079,6 +3085,8 @@ class TestWebApp(unittest.TestCase):
     def test_award_xp_and_drain_level(self):
         self.send('settings', dual_class=False)
         char = self.select_unit(level=1, race='Human', classes=['Thief'])
+        while char.level != [1]:                        # level is an xp budget, so some Thieves start at 2nd
+            char = self.select_unit(level=1, race='Human', classes=['Thief'])
         char.xp = 1000
         state = self.send('award-xp')
         self.assertEqual((state['sheet']['xp'], state['sheet']['level']), (2000, '2'))
@@ -3121,6 +3129,69 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual([m['name'] for m in state['party']], ['Cat', 'Bob'])
         self.assertIsNone(state['position'])            # a new character is on the sheet
         self.send('select', expect=409, position=5)
+
+    # ------------------------------------------- full party, sorting, saves
+
+    def test_generate_party_uses_level_range(self):
+        import gameservices
+        self.send('settings', max_level=5)
+        state = self.send('settings', min_level=9)      # min pushes max up
+        self.assertEqual((state['settings']['min_level'], state['settings']['max_level']), (9, 9))
+        self.send('settings', min_level=3)
+        with mock.patch.object(gameservices, 'generate_party', wraps=gameservices.generate_party) as service:
+            state = self.send('generate-party')
+        config = service.call_args.args[0]
+        self.assertEqual((config.min_level, config.max_level), (3, 9))
+        self.assertEqual((len(state['party']), state['position'], state['unsaved']), (8, 0, False))
+        self.assertAlmostEqual(sum(a['count'] for a in state['archetypes']), 8, delta=0.1)
+
+    def test_archetypes_include_unclassed_members(self):
+        self.select_unit(race='Human', classes=['0-level'])
+        self.send('add-member')
+        self.select_unit(race='Half-elf', classes=['Fighter', 'Thief'])
+        counts = {a['name']: a['count'] for a in self.send('add-member')['archetypes']}
+        self.assertEqual(counts, {'Cleric': 0, 'Fighter': 0.5, 'Magic User': 0, 'Thief': 0.5, 'No class': 1})
+
+    def test_sort_party_matches_party_model(self):
+        self.send('generate-party')
+        self.send('sort-party')
+        values = [c.hp * (25 - (10 + c.calculate_ac())) / 15 for c in self.session.party]
+        self.assertEqual(values, sorted(values, reverse=True))
+
+    def test_save_load_delete(self):
+        self.fill_party('Ann', 'Bob')
+        self.assertTrue(self.send('drain-level')['unsaved'])
+        self.assertFalse(self.send('save-party', slot=2)['unsaved'])
+        slots = self.client.get('/api/saves').json()
+        self.assertEqual(len(slots), 8)
+        self.assertEqual([s['name'] for s in slots if s['saved']], ['Slot 2'])
+        self.send('generate-party')
+        state = self.send('load-party', slot=2)
+        self.assertEqual([m['name'] for m in state['party']], ['Ann', 'Bob'])
+        self.assertEqual((state['position'], state['unsaved']), (0, False))
+        self.assertEqual(self.send('rename', name='Cat')['message'], 'Ann is now Cat')      # events still work
+        self.send('delete-save', slot=2)
+        self.send('load-party', expect=409, slot=2)
+        self.send('delete-save', expect=409, slot=2)
+        self.send('save-party', expect=422, slot=9)
+
+    def test_save_needs_a_party(self):
+        self.send('save-party', expect=409, slot=1)
+
+    def test_unreadable_save_leaves_party_alone(self):
+        import gameservices
+        from party import Party
+        self.fill_party('Ann')
+        with open(os.path.join(self.webapp.SAVE_FOLDER, 'Slot 1.pkl'), 'wb') as fh:
+            fh.write(b'not a save')
+        old = Party()                                   # a character from before a newer field existed
+        old.add_member(make_fighter(level=2))
+        del old.get_member(0).dual_class
+        gameservices.save_party(old, 'Slot 2', location=self.webapp.SAVE_FOLDER)
+        for slot in (1, 2):
+            self.send('load-party', expect=409, slot=slot)
+            state = self.client.get('/api/state').json()
+            self.assertEqual([m['name'] for m in state['party']], ['Ann'])
 
     def test_party_holds_eight(self):
         self.fill_party(*'ABCDEFGH')
