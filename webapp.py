@@ -19,12 +19,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
+import attributes
 import datalocus
 import gameservices
 import psionics
+import selectclass
 from character import CharacterEventType
 from gameevents import EventBus
-from generationconfig import DEFAULT_OA_LABEL, LEVEL_OPTIONS, OA_BLEND_OPTIONS, GenerationConfig
+from generationconfig import DEFAULT_OA_LABEL, GENDER_OPTIONS, LEVEL_OPTIONS, OA_BLEND_OPTIONS, GenerationConfig
 from party import Party, PartyEventType
 
 PROJECT_FOLDER = os.path.dirname(os.path.abspath(__file__))
@@ -98,6 +100,66 @@ def archetype_counts(party):
 
 
 # ===========================================================================
+# METHODS I-V: rolled attributes waiting for a race and class
+# ===========================================================================
+
+METHODS = [                                             # same wording as the desktop app's main menu
+    {'method': 1, 'name': 'Method I', 'description': '4d6, keep the top three, player selects order'},
+    {'method': 2, 'name': 'Method II', 'description': '3d6 twelve times, keep the top six, player selects order'},
+    {'method': 3, 'name': 'Method III', 'description': '3d6 six times per attribute, order is locked'},
+    {'method': 4, 'name': 'Method IV',
+     'description': 'create 12 characters via 3d6, player selects one, order is locked'},
+    {'method': 5, 'name': 'Method V', 'description': 'class-based 3d6 to 9d6 method, order is locked'},
+    {'method': 6, 'name': 'Method VI', 'description': 'hybrid of Methods I & V, order is locked'},
+]
+
+
+class Roll:
+    """One roll of the dice.  Each set is seven scores, Str to Com, before racial modifiers.
+
+    Methods I-III roll one set.  Method IV rolls twelve and waits for the player to choose one.  Method V
+    waits for a class, then rolls a set for it.  The dice and the eligibility rules are the domain's."""
+
+    def __init__(self, method, charclass=None):
+        self.method, self.charclass = method, charclass
+        self.chosen = 0
+        if method == 4:
+            self.sets, self.chosen = attributes.methodiv(), None
+        elif method == 5 and charclass is None:
+            self.sets, self.chosen = [], None
+        elif method == 5:
+            self.sets = [attributes.methodv(charclass)]
+        else:
+            self.sets = [{1: attributes.methodi, 2: attributes.methodii, 3: attributes.methodiii}[method]()]
+
+    @property
+    def scores(self):
+        return None if self.chosen is None else self.sets[self.chosen]
+
+    def choices(self):
+        """Return (races, classes, pairs): what these scores qualify for, and which go together."""
+        eligible = selectclass.IsEligible()
+        if self.method == 5:                            # every class is listed; races wait for a class
+            eligible.eligible([18] * 7)
+            classes = eligible.eligible_classes
+            if self.charclass is None:
+                return [], classes, []
+            eligible.filtered_eligibility(self.scores, self.charclass)
+            return eligible.eligible_races, classes, [(race, self.charclass) for race in eligible.eligible_races]
+        if self.scores is None:
+            return [], [], []
+        eligible.eligible(self.scores)
+        pairs = [(pair[0], '/'.join(pair[1:])) for pair in eligible.eligible_races_classes]
+        return eligible.eligible_races, eligible.eligible_classes, pairs
+
+    def state(self):
+        races, classes, pairs = self.choices()
+        return {'method': self.method, 'sets': self.sets, 'chosen': self.chosen, 'charclass': self.charclass,
+                'can_swap': self.method in (1, 2), 'races': races, 'classes': classes, 'pairs': pairs,
+                'modifiers': {race: attributes.display_racial_bonuses_i(race) for race in races}}
+
+
+# ===========================================================================
 # THE SESSION: one party, one selected character, one set of settings
 # ===========================================================================
 
@@ -111,6 +173,8 @@ class Session:
         self.unsaved = False                            # True once a party member changes after a save or load
         self._subscribe()
         self.selected = None
+        self.method = 6                                 # the generation method in use, 1 to 6
+        self.roll = None                                # Methods I-V: a Roll waiting for a race and class
         self.new_character()
 
     def _subscribe(self):                               # same wording as the desktop app's event handlers
@@ -129,11 +193,24 @@ class Session:
     def new_character(self):
         self.config.set_oa_frequency(self.config.oa_frequency)      # re-syncs the engine-wide blend
         self.selected = gameservices.generate_character(self.config, event_bus=self.event_bus)
+        self.method, self.roll = 6, None
+
+    def start_method(self, method):                     # Method VI makes a character at once; I-V roll first
+        if method == 6:
+            self.new_character()
+        else:
+            self.method, self.roll = method, Roll(method)
+
+    def create_character(self, race, charclass):        # Methods I-V: the roll becomes a character
+        self.selected = gameservices.generate_character(self.config, event_bus=self.event_bus, race=race,
+                                                        charclass=charclass, attribs=self.roll.scores)
+        self.roll = None
 
     def new_party(self):
         self.config.set_oa_frequency(self.config.oa_frequency)
         gameservices.generate_party(self.config, self.party, self.event_bus)
         self.selected = self.party.get_member(0)
+        self.method, self.roll = 6, None
         self.unsaved = False                            # freshly rolled: nothing to lose by rolling again
         self.message = 'A new party has been generated'
 
@@ -174,10 +251,12 @@ class Session:
             'position': position,                       # the selected unit's party slot, or None
             'party': [party_row(member) for member in self.party],
             'party_size': Party.MAX_SIZE,
+            'method': self.method,
+            'roll': None if self.roll is None else self.roll.state(),
             'unsaved': self.unsaved and not self.party.is_empty(),
             'archetypes': archetype_counts(self.party),
             'settings': {'level': self.config.level, 'oa_blend': self.config.oa_blend_label,
-                         'dual_class': self.config.dual_class_enabled,
+                         'dual_class': self.config.dual_class_enabled, 'gender': self.config.gender,
                          'min_level': self.config.min_level, 'max_level': self.config.max_level},
             'can': {                                    # which commands the page offers right now
                 'add': position is None and not self.party.is_full(),
@@ -220,6 +299,7 @@ class Settings(BaseModel):                              # only the settings that
     level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
     oa_blend: Optional[str] = None
     dual_class: Optional[bool] = None
+    gender: Optional[Literal[tuple(GENDER_OPTIONS)]] = None
     min_level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
     max_level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
 
@@ -241,6 +321,28 @@ class Slot(BaseModel):                                  # save slot, counting fr
     @property
     def save_name(self):
         return f'Slot {self.slot}'
+
+
+class Method(BaseModel):
+    method: int = Field(ge=1, le=6)
+
+
+class Swap(BaseModel):                                  # two attributes, Str to Cha; Com is locked
+    first: int = Field(ge=0, le=5)
+    second: int = Field(ge=0, le=5)
+
+
+class SetChoice(BaseModel):                             # Method IV: one of the twelve, or None to un-choose
+    chosen: Optional[int] = Field(ge=0, le=11)
+
+
+class ClassChoice(BaseModel):                           # Method V
+    charclass: str
+
+
+class RaceAndClass(BaseModel):
+    race: str
+    charclass: str
 
 
 class NewName(BaseModel):
@@ -267,7 +369,8 @@ def page():
 
 @app.get('/api/options')
 def options():                                          # fills the page's dropdowns
-    return {'levels': LEVEL_OPTIONS, 'oa_blends': list(OA_BLEND_OPTIONS), 'default_oa_blend': DEFAULT_OA_LABEL}
+    return {'levels': LEVEL_OPTIONS, 'oa_blends': list(OA_BLEND_OPTIONS), 'default_oa_blend': DEFAULT_OA_LABEL,
+            'genders': GENDER_OPTIONS, 'methods': METHODS}
 
 
 @app.get('/api/state')
@@ -285,6 +388,8 @@ def change_settings(settings: Settings):
             session.config.set_oa_blend_label(settings.oa_blend)
         if settings.dual_class is not None:
             session.config.dual_class_enabled = settings.dual_class
+        if settings.gender is not None:
+            session.config.gender = settings.gender
         if settings.min_level is not None:              # GenerationConfig keeps min <= max
             session.config.set_min_level(settings.min_level)
         if settings.max_level is not None:
@@ -296,6 +401,64 @@ def change_settings(settings: Settings):
 def generate_character():
     return command(session.new_character)
 
+
+# ---------------------------------------------------------------- Methods I-V
+
+def current_roll(*methods):                             # the roll in progress, if it's from one of these methods
+    if session.roll is None or session.roll.method not in methods:
+        refuse('Choose a method and roll first.')
+    return session.roll
+
+
+@app.post('/api/start-method')
+def start_method(choice: Method):
+    return command(lambda: session.start_method(choice.method))
+
+
+@app.post('/api/reroll')
+def reroll():                                           # Method V keeps its class
+    def action():
+        roll = current_roll(1, 2, 3, 4, 5)
+        session.roll = Roll(roll.method, roll.charclass)
+    return command(action)
+
+
+@app.post('/api/swap-attributes')
+def swap_attributes(swap: Swap):
+    def action():
+        scores = current_roll(1, 2).scores
+        scores[swap.first], scores[swap.second] = scores[swap.second], scores[swap.first]
+    return command(action)
+
+
+@app.post('/api/choose-set')
+def choose_set(choice: SetChoice):
+    def action():
+        current_roll(4).chosen = choice.chosen
+    return command(action)
+
+
+@app.post('/api/choose-class')
+def choose_class(choice: ClassChoice):                  # Method V: rolls for this class
+    def action():
+        if current_roll(5).charclass is not None:       # Method V only moves forward (owner ruling)
+            refuse('A class has already been chosen.')
+        if choice.charclass not in Roll(5).choices()[1]:
+            refuse(f"{choice.charclass} isn't a class you can choose.")
+        session.roll = Roll(5, choice.charclass)
+    return command(action)
+
+
+@app.post('/api/create-character')
+def create_character(choice: RaceAndClass):
+    def action():
+        if (choice.race, choice.charclass) not in current_roll(1, 2, 3, 4, 5).choices()[2]:
+            refuse(f"These attributes don't qualify for {choice.race} {choice.charclass}.")
+        session.create_character(choice.race, choice.charclass)
+    return command(action)
+
+
+# ----------------------------------------------------------- the sheet and party
 
 @app.post('/api/select')
 def select(slot: Position):
@@ -360,11 +523,11 @@ def add_member():
 
 
 @app.post('/api/remove-member')
-def remove_member():                                    # then rolls a new character, as the desktop app does
+def remove_member():                                    # then starts a new character, as the desktop app does
     def action():
         if not session.party.remove_member(session.selected):
             refuse("This character isn't in the party.")
-        session.new_character()
+        session.start_method(session.method)
     return command(action, changes_party=True)
 
 

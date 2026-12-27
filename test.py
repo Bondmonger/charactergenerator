@@ -3017,7 +3017,7 @@ class TestWebApp(unittest.TestCase):
             state = self.send('generate-character')
         config = service.call_args.args[0]
         self.assertEqual((config.level, config.oa_blend_label, config.dual_class_enabled), (7, '50%', False))
-        self.assertEqual(state['settings'], {'level': 7, 'oa_blend': '50%', 'dual_class': False,
+        self.assertEqual(state['settings'], {'level': 7, 'oa_blend': '50%', 'dual_class': False, 'gender': 'random',
                                              'min_level': 1, 'max_level': 1})
 
     def test_bad_input_is_rejected(self):
@@ -3129,6 +3129,75 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual([m['name'] for m in state['party']], ['Cat', 'Bob'])
         self.assertIsNone(state['position'])            # a new character is on the sheet
         self.send('select', expect=409, position=5)
+
+    # --------------------------------------------------------- Methods I-V
+
+    def test_methods_one_to_four_create_the_chosen_character(self):
+        self.send('settings', gender='female', level=3)
+        for method in (1, 2, 3, 4):
+            roll = {'pairs': []}
+            while not roll['pairs']:                    # a roll can qualify for nothing
+                roll = self.send('start-method', method=method)['roll']
+                if method == 4:
+                    self.assertEqual((len(roll['sets']), roll['chosen'], roll['pairs']), (12, None, []))
+                    roll = self.send('choose-set', chosen=5)['roll']
+            for race, charclass in roll['pairs']:       # the lists agree with the pairs
+                self.assertIn(race, roll['races'])
+                self.assertIn(charclass, roll['classes'])
+            race, charclass = next((p for p in roll['pairs'] if p[1] != 'Bard'), roll['pairs'][0])
+            state = self.send('create-character', race=race, charclass=charclass)
+            self.assertIsNone(state['roll'])
+            self.assertEqual(state['method'], method)   # New Character uses the same method again
+            self.assertEqual((state['sheet']['race'], state['sheet']['gender']), (race, 'female'))
+            if charclass != 'Bard':                     # a chosen Bard starts as a Fighter
+                self.assertEqual(state['sheet']['character_class'], charclass)
+
+    def test_create_character_uses_the_rolled_scores(self):
+        import gameservices
+        self.send('start-method', method=1)
+        self.session.roll.sets = [[15, 9, 10, 14, 13, 11, 8]]
+        with mock.patch.object(gameservices, 'generate_character', wraps=gameservices.generate_character) as service:
+            self.send('create-character', race='Human', charclass='Fighter')
+        self.assertEqual(service.call_args.kwargs['attribs'], [15, 9, 10, 14, 13, 11, 8])
+
+    def test_unqualified_choice_is_refused(self):
+        self.send('create-character', expect=409, race='Human', charclass='Fighter')        # nothing rolled
+        self.send('start-method', method=1)
+        self.session.roll.sets = [[15, 9, 10, 14, 13, 11, 8]]
+        self.send('create-character', expect=409, race='Human', charclass='Paladin')
+        self.assertIsNotNone(self.session.roll)
+
+    def test_swap_attributes(self):
+        self.send('start-method', method=2)
+        self.session.roll.sets = [[3, 4, 5, 6, 7, 8, 9]]
+        roll = self.send('swap-attributes', first=0, second=5)['roll']
+        self.assertEqual(roll['sets'], [[8, 4, 5, 6, 7, 3, 9]])
+        self.send('swap-attributes', expect=422, first=0, second=6)     # Com is locked
+        self.send('start-method', method=3)
+        self.send('swap-attributes', expect=409, first=0, second=1)     # and so is all of Method III
+
+    def test_method_five_rolls_for_a_class(self):
+        roll = self.send('start-method', method=5)['roll']
+        self.assertEqual((roll['sets'], roll['races']), ([], []))
+        self.assertIn('Fighter/Thief', roll['classes'])
+        self.send('choose-class', expect=409, charclass='Plumber')
+        roll = self.send('choose-class', charclass='Fighter')['roll']
+        self.send('choose-class', expect=409, charclass='Fighter')      # a second pick must not reroll
+        self.assertEqual(self.client.get('/api/state').json()['roll']['sets'], roll['sets'])
+        while not roll['races']:
+            roll = self.send('reroll')['roll']
+        self.assertEqual((roll['charclass'], {p[1] for p in roll['pairs']}), ('Fighter', {'Fighter'}))
+        self.send('choose-class', expect=409, charclass='Thief')
+        self.assertIn('Thief', roll['classes'])         # still listed, for the page to gray out
+        state = self.send('create-character', race=roll['races'][0], charclass='Fighter')
+        self.assertEqual(state['sheet']['character_class'], 'Fighter')
+
+    def test_method_six_and_remove_member_follow_the_method(self):
+        self.send('start-method', method=3)
+        self.assertIsNone(self.send('start-method', method=6)['roll'])
+        self.fill_party('Ann')
+        self.session.method = 3
+        self.assertEqual(self.send('remove-member')['roll']['method'], 3)
 
     # ------------------------------------------- full party, sorting, saves
 
