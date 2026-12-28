@@ -194,15 +194,20 @@ def next_xp(classes, levels, attrs, diff=0):                                    
 
 
 def increment_xp(classes, levels, xp, atts):                    # increments levels until all xp are spent
-    temp = next_xp(classes, levels, atts)
-    nextlevel, nextxp_class = temp[temp.index(min(temp))], []
-    while nextlevel <= xp:
-        levels[temp.index(min(temp))] += 1
-        temp = next_xp(classes, levels, atts)
-        nextlevel = temp[temp.index(min(temp))]                 # Modifies levels[]
-    nextxp_class.append(nextlevel)
-    nextxp_class.append(classes[temp.index(min(temp))])
-    return nextxp_class                                         # ...and returns the impending level threshold
+    number_of_classes, attrs_list = len(classes), list(atts.values())
+    thresholds = [return_xp(ch_class) for ch_class in classes]
+    bonuses = [bonus_check(ch_class, attrs_list) for ch_class in classes]
+
+    def impending(a):                                           # the same sum as next_xp(), for one class.  Thresholds
+        threshold = int(thresholds[a][levels[a]]) * number_of_classes   # and bonuses can't change on the way up, so they're
+        return threshold * 10 / 11 if bonuses[a] else threshold     # looked up once, not at every level
+
+    temp = [impending(a) for a in range(number_of_classes)]
+    while min(temp) <= xp:
+        lowest = temp.index(min(temp))
+        levels[lowest] += 1                                     # Modifies levels[]
+        temp[lowest] = impending(lowest)
+    return [min(temp), classes[temp.index(min(temp))]]          # ...and returns the impending level threshold
 
 
 def flatten(hp_batches, divisor=None):                          # adds up the elements in nested HP list(s)

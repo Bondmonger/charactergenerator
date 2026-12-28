@@ -268,6 +268,7 @@ def set_oa_multiplier(value: float) -> None:
     _oa_multiplier = value
     race_class_data.cache_clear()
     race_only_data.cache_clear()
+    race_weights.cache_clear()
     weighted_multi.cache_clear()
     multiclass_prob.cache_clear()
     weighted_class.cache_clear()
@@ -298,13 +299,15 @@ def race_only_data():
     return min_df[min_df['hum_base'] == "-"]  # creates a dataframe slice of races only
 
 
-def random_race():                                                          # returns a random race from weighted array
-    race_df = race_only_data()
-    attributes_dict = race_df.to_dict(orient='records')
-    race_dict = {}                                                          # converts race dataframe into a dictionary
-    for race_class in attributes_dict:                                      # walks through the race dict...
-        race_dict[race_class['charclass']] = race_class['modifiedfreq']     # generates weighted dict
-    return random.choices(list(race_dict.keys()), weights=race_dict.values(), k=1)[0]
+@lru_cache(maxsize=10)
+def race_weights():                 # returns (('Aquatic Elf', ...), (39.0, ...)): every race and its weight
+    race_df = race_only_data()      # cached because every random unit needs it, and pandas is slow
+    return tuple(race_df['charclass']), tuple(race_df['modifiedfreq'])
+
+
+def random_race():                  # returns a random race from weighted array
+    races, weights = race_weights()
+    return random.choices(races, weights=weights, k=1)[0]
 
 
 @lru_cache(maxsize=30)              # accepts "Fighter/Magic User/Thief"

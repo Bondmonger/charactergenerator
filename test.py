@@ -2955,6 +2955,59 @@ class TestDomainHeadlessness(unittest.TestCase):
 
 
 # ===========================================================================
+# GENERATION SHORTCUTS (random_race() and increment_xp() look things up once)
+# ===========================================================================
+
+class TestGenerationShortcuts(unittest.TestCase):
+
+    def test_race_weights_follow_the_oa_blend(self):    # a stale cache would ignore a new blend
+        import generationconfig
+        import selectclass
+        self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+        seen = set()
+        for multiplier in generationconfig.OA_BLEND_OPTIONS.values():
+            selectclass.set_oa_multiplier(multiplier)
+            table = selectclass.race_only_data()
+            weights = dict(zip(*selectclass.race_weights()))
+            self.assertEqual(weights, dict(zip(table['charclass'], table['modifiedfreq'])))
+            seen.add(tuple(weights.values()))
+        self.assertGreater(len(seen), 4)
+
+    def test_random_race_respects_the_extremes(self):
+        import selectclass
+        self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+        table = selectclass.race_only_data()
+        source = dict(zip(table['charclass'], table['source']))
+        for multiplier, wanted in ((0, True), (float('inf'), False)):
+            selectclass.set_oa_multiplier(multiplier)
+            drawn = {selectclass.random_race() for _ in range(2000)} - {'Human'}
+            self.assertGreater(len(drawn), 3)
+            self.assertEqual({source[race] == 'OA' for race in drawn}, {wanted})
+
+    def test_increment_xp_matches_next_xp_step_by_step(self):
+        import generatecharacter
+
+        def one_step_at_a_time(classes, levels, xp, attributes):        # how increment_xp() used to work
+            temp = generatecharacter.next_xp(classes, levels, attributes)
+            while min(temp) <= xp:
+                levels[temp.index(min(temp))] += 1
+                temp = generatecharacter.next_xp(classes, levels, attributes)
+            return [min(temp), classes[temp.index(min(temp))]]
+
+        names = ['Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com']
+        careers = [['Fighter'], ['Thief'], ['Bard'], ['Druid'], ['Monk'], ['Samurai'], ['Fighter', 'Thief'],
+                   ['Cleric', 'Fighter', 'Magic User'], ['Fighter', 'Magic User', 'Thief']]
+        for classes in careers:
+            for score in (9, 18):                       # without and with the 10% bonus
+                attributes = dict.fromkeys(names, score)
+                for xp in (0, 1, 1250, 2000, 2001, 17500, 110000, 750000, 1500000):
+                    old, new = [0] * len(classes), [0] * len(classes)
+                    self.assertEqual(generatecharacter.increment_xp(classes, new, xp, attributes),
+                                     one_step_at_a_time(classes, old, xp, attributes), (classes, score, xp))
+                    self.assertEqual(new, old, (classes, score, xp))
+
+
+# ===========================================================================
 # BULK TEST STATISTICS (bulkanalysis.py)
 # ===========================================================================
 
