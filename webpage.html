@@ -8,7 +8,7 @@
   /* Fixed-width text on black in beveled panels, after the desktop chargen and the Gold Box games.
      To try another font, put its name first in the --font list. */
   :root { --font: Consolas, "Cascadia Mono", "Courier New", monospace;
-          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #6699ff; --bevel: #8a8a8a; }
+          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #4d88ff; --bevel: #8a8a8a; }
   * { box-sizing: border-box; }
   html { scrollbar-gutter: stable; }     /* nothing shifts when a scrollbar appears */
   body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
@@ -108,6 +108,25 @@
   .choices .picked:disabled, .choices .picked:disabled:hover { background: var(--bright); color: var(--black); }
   .choices button.ruled-out:hover:enabled { color: var(--black); }
 
+  /* Bulk Test: statistics on the left, one row's breakdown on the right, 22 lines each whatever the sample */
+  #bulk-top { display: grid; grid-template-columns: 1fr 21ch 1fr; }
+  #bulk-top > div { grid-area: auto; }
+  #bulk-actions { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; }
+  #bulk-sample { align-content: center; display: grid; }
+  #bulk-sample dt { width: 11ch; flex: none; }
+  #bulk-sample dd { white-space: nowrap; }
+  #settings .wide-choice select { width: 29ch; }        /* the lists change with each other; their boxes don't */
+  #bulk-report { display: grid; grid-template-columns: 1fr 1fr; }
+  #bulk-rows, #bulk-breakdown { display: grid; grid-template-rows: repeat(23, 1.25em); align-content: start; overflow-x: auto; }
+  .stat { display: grid; grid-template-columns: 18ch repeat(4, 9ch); justify-content: space-between; min-width: 55ch;
+          padding: 0 4px; white-space: pre; text-align: right; }
+  .share { display: grid; grid-template-columns: 18ch 1fr; gap: 2ch; padding: 0 4px; white-space: nowrap; }
+  .share > :first-child { text-align: right; }
+  .share > span { color: var(--bright); }
+  .share.heading > span { color: var(--text); }
+  .share button { justify-self: start; padding: 0; }
+  [inert] { opacity: .6; }                              /* waiting for a sample */
+
   .slots { display: grid; grid-template-columns: repeat(4, 1fr); }
   .slots button { min-height: 5.5em; border: 4px ridge var(--bevel); padding: 6px 10px; white-space: pre-line; vertical-align: top; }
   .slots button:disabled { color: #8a8a8a; background: var(--black); cursor: default; }
@@ -123,7 +142,8 @@
     main { padding: 6px; }
     #sheet-screen { grid-template-columns: 18ch 1fr; grid-template-rows: none;
                     grid-template-areas: "title title" "scores details" "party party" "settings settings"; }
-    #full-top { grid-template-columns: 1fr; }
+    #full-top, #bulk-top { grid-template-columns: 1fr; }
+    #bulk-report { grid-template-columns: 60ch 1fr; }
     .slots { grid-template-columns: repeat(2, 1fr); }
     #roll-top { grid-template-columns: 1fr 21ch; }
     #dice { grid-column: 1 / -1; order: -1; }
@@ -132,6 +152,9 @@
     #races, #classes { grid-template-columns: 1fr; }
     .choices > div { grid-auto-flow: row; grid-template-rows: none; grid-auto-rows: 1.25em;
                      height: 28em; overflow-y: auto; }      /* fixed height, so the frames stay put; long lists scroll */
+  }
+  @media (max-width: 1000px) {
+    #bulk-report { grid-template-columns: 1fr; }
   }
   @media (max-width: 720px) {
     body { font-size: 14px; }
@@ -143,6 +166,10 @@
     #dice.twelve { grid-template-columns: 3ch 4ch repeat(12, 2.6ch); justify-content: start; }
     .choices { grid-template-columns: 1fr; }
     .choices > div { height: 16em; }
+    #settings .wide-choice { grid-template-columns: 1fr; }       /* label above, so the longest class fits */
+    #settings .wide-choice span { text-align: left; }
+    .share { grid-template-columns: 7ch 1fr; }
+    .share.heading > span { text-align: left; }
   }
 </style>
 </head>
@@ -169,6 +196,10 @@
       <label id="dual-choice"><span>auto dual-class:</span><input type="checkbox" id="dual-class"></label>
       <label id="gender-choice"><span>gender:</span><select id="gender"></select></label>
       <label id="single-level"><span>level:</span><select id="level"></select></label>
+      <label class="bulk-choice wide-choice"><span>race:</span><select id="bulk-race"></select></label>
+      <label class="bulk-choice wide-choice"><span>character class:</span><select id="bulk-charclass"></select></label>
+      <label class="bulk-choice"><span>gender:</span><select id="bulk-gender"></select></label>
+      <label class="bulk-choice"><span>sample size:</span><select id="samplesize"></select></label>
     </div>
   </section>
   <section id="full-screen" hidden>
@@ -177,6 +208,11 @@
   </section>
   <section id="expanded-screen" hidden>
     <div class="panel">Expanded Party</div>
+  </section>
+  <section id="bulk-screen" hidden>
+    <div class="panel">Bulk Test</div>
+    <div id="bulk-top"><div id="bulk-actions" class="panel"></div><dl id="bulk-sample" class="panel"></dl></div>
+    <div id="bulk-report"><div id="bulk-rows" class="panel"></div><div id="bulk-breakdown" class="panel"></div></div>
   </section>
   <div id="roster" class="panel" hidden></div>
   <section id="slots-screen" hidden>
@@ -190,7 +226,8 @@
 const get = id => document.getElementById(id);
 const DASH = '-';
 let state = null;       // the last state the server sent
-let screen = 'menu';    // menu, roll (Methods I-V), sheet, expanded (party), full (Party Maker) or slots (saves)
+let screen = 'menu';    // menu, roll (Methods I-V), sheet, expanded (party), full (Party Maker),
+                        // bulk (Bulk Test) or slots (saves)
 let mode = 'normal';    // what the command bar is asking for: normal, name, order, dual-class or confirm
 let saves = [];         // the save slots, as last listed by the server
 let slotAction = '';    // what picking a save slot does: save, load or delete
@@ -199,6 +236,9 @@ let methods = [];       // the main menu: {method, name, description}
 let lifted = null;      // Methods I and II: the attribute picked up, waiting for one to swap with
 let picked = null;      // Methods I-IV: the race or class chosen first: {kind: 'races' or 'classes', name}
 let busy = false;
+let working = null;     // while a Bulk Test sample is generated: {text, timer}
+
+const OUTDATED = 'This page and the server are different versions. Stop and restart webapp.py in PyCharm, then refresh this page.';
 
 function element(tag, properties = {}, ...children) {
   const node = Object.assign(document.createElement(tag), properties);
@@ -217,7 +257,7 @@ async function request(url, options) {
   }
   if (response.ok) return response.json();
   if ([404, 405, 422].includes(response.status)) {        // the server doesn't know this command, so it's an older one
-    throw new Error('This page and the server are different versions. Stop and restart webapp.py in PyCharm, then refresh this page.');
+    throw new Error(OUTDATED);
   }
   const reply = await response.json().catch(() => ({}));
   throw new Error(typeof reply.detail === 'string' ? reply.detail
@@ -233,9 +273,14 @@ async function send(command, body = {}) {           // runs one command, then re
     mode = 'normal';
     lifted = picked = null;
     if (screen === 'roll' && !state.roll) screen = 'sheet';      // the roll has become a character
+    stopWorking();
     draw();
     return true;
   } catch (error) {
+    if (working) {
+      stopWorking();
+      draw();
+    }
     get('message').textContent = error.message;
     return false;
   } finally {
@@ -302,6 +347,23 @@ function pickRaceOrClass(kind, name) {              // choose one, then its part
   }
 }
 
+function stopWorking() {
+  clearInterval(working?.timer);
+  working = null;
+}
+
+async function generateBulk() {                     // counts the seconds, since a large sample takes several
+  if (busy) return;
+  const focused = document.activeElement?.dataset?.key, started = Date.now();
+  const text = `Generating ${state.bulk.samplesize} units...`;
+  working = {text, timer: setInterval(() => {
+    get('message').textContent = `${text} ${Math.floor((Date.now() - started) / 1000)} s`;
+  }, 1000)};
+  draw();
+  await send('generate-bulk');
+  if (focused) focusOn(focused);
+}
+
 function dualClass() {                              // a single option applies directly
   const options = state.dual_class_options;
   if (options.length === 1) send('dual-class', {destination: options[0]});
@@ -341,7 +403,14 @@ function commands() {
   if (screen === 'menu') return [
     ['c', '_Character Sheet', () => show('sheet'), 'view'],
     ['p', 'Expanded _Party', () => show('expanded'), 'view'],
-    ['m', 'Party _Maker', () => show('full'), 'view']];
+    ['m', 'Party _Maker', () => show('full'), 'view'],
+    ['b', '_Bulk Test', () => show('bulk'), 'view']];
+  if (screen === 'bulk') return [
+    ['g', '_Generate Units', generateBulk, 'bulk-actions'],
+    ['m', 'Party _Maker', () => show('full'), 'view'],
+    ['p', 'Expanded _Party', () => show('expanded'), 'view'],
+    ['c', '_Character Sheet', () => show('sheet'), 'view'],
+    menu];
   if (screen === 'roll') return [
     ['r', '_Reroll', (state.roll.method !== 5 || state.roll.charclass !== null) && (() => send('reroll')), 'roll-actions'],
     ['p', 'Expanded _Party', () => show('expanded'), 'view'],
@@ -383,7 +452,7 @@ async function pickMember(position) {               // a party number: choose a 
 
 function pickNumber(index) {                        // number keys 1-8
   if (screen === 'menu') { if (methods[index]) startMethod(index + 1); }
-  else if (screen === 'roll') return;
+  else if (screen === 'roll' || screen === 'bulk') return;
   else if (screen === 'slots') pickSaveSlot(index);
   else pickMember(index);
 }
@@ -583,6 +652,49 @@ function drawArchetypes() {                         // the pie shows proportions
   get('archetypes').replaceChildren(pie, legend);
 }
 
+function drawBulk() {                               // the server sends finished text; this only lays it out
+  const {bulk} = state, sample = bulk.sample ?? {}, dual = {true: 'on', false: 'off'}[sample.dual_class];
+  const fill = (id, options, value) => {            // race and class narrow each other
+    get(id).replaceChildren(...options.map(option => new Option(option)));
+    get(id).value = value;
+  };
+  fill('bulk-race', bulk.races, bulk.race);
+  fill('bulk-charclass', bulk.classes, bulk.charclass);
+  get('bulk-gender').value = bulk.gender;
+  get('samplesize').value = bulk.samplesize;
+  fillList(get('bulk-sample'), [['Units', sample.units], ['Level', sample.level], ['Race', sample.race], ['Class', sample.charclass],
+    ['Gender', sample.gender], ['OA blend', sample.oa_blend], ['Dual-class', dual],
+    ['Runtime', sample.runtime_ms === undefined ? null : `${sample.runtime_ms} ms`]]);
+
+  const cells = values => values.map(value => element('span', {textContent: value}));
+  get('bulk-rows').replaceChildren(
+    element('div', {className: 'stat heading'}, ...cells(['', 'MEAN ', 'MEDIAN ', 'MINIMUM ', 'MAXIMUM '])),
+    ...bulk.rows.map(row => {
+      if (!row) return element('div');
+      const chosen = bulk.breakdown.key === row.key && bulk.sample !== null;
+      const values = (row.statistics ?? ['', '', '', '']).map(value => value ?? DASH)
+        .map(value => value.endsWith('"') ? value : value + ' ');      // the inch mark gets its own column, so the digits line up
+      const button = element('button', {type: 'button', className: 'stat' + (chosen ? ' selected' : ''), disabled: bulk.sample === null,
+        onclick: () => send('bulk-breakdown', {row: row.key})}, ...cells([row.label, ...values]));
+      button.setAttribute('aria-pressed', chosen);
+      button.dataset.key = `stat ${row.key}`;
+      return button;
+    }));
+
+  const {key, label, above, lines, below} = bulk.breakdown;
+  const turn = (page, name) => {                    // OTHER, FEWER THAN or GREATER THAN: click for more
+    const button = element('button', {type: 'button', textContent: page.label,
+      onclick: () => send('bulk-breakdown', {row: key, start: page.start})});
+    button.dataset.key = `page ${name}`;
+    return element('div', {className: 'share'}, element('span', {textContent: page.share}), button);
+  };
+  get('bulk-breakdown').replaceChildren(
+    element('div', {className: 'share heading'}, ...cells([bulk.sample ? label : ''])),
+    ...(above ? [turn(above, 'above')] : []),
+    ...lines.map(line => element('div', {className: 'share'}, ...cells([line.share, line.value]))),
+    ...(below ? [turn(below, 'below')] : []));
+}
+
 function drawSlots() {
   const titles = {save: 'Save Party: choose a slot', load: 'Load Party: choose a slot', delete: 'Delete a Save: choose a slot'};
   get('slots-title').textContent = titles[slotAction];
@@ -595,7 +707,7 @@ function drawSlots() {
 }
 
 function drawCommands() {
-  for (const id of ['full-actions', 'roll-actions']) {
+  for (const id of ['full-actions', 'roll-actions', 'bulk-actions']) {
     get(id).replaceChildren(...commands().filter(([, , , panel]) => panel === id).map(commandButton));
   }
   const bar = get('commands');
@@ -630,21 +742,27 @@ function drawCommands() {
 
 function draw() {
   const focused = document.activeElement?.dataset?.key;     // redrawing replaces the buttons, so put focus back
-  for (const name of ['menu', 'roll', 'sheet', 'expanded', 'full', 'slots']) get(name + '-screen').hidden = screen !== name;
+  const setting = screen === 'bulk' && document.activeElement?.closest('#settings') ? document.activeElement : null;
+  for (const name of ['menu', 'roll', 'sheet', 'expanded', 'full', 'bulk', 'slots']) get(name + '-screen').hidden = screen !== name;
   get('roster').hidden = screen !== 'expanded' && screen !== 'full';
   if (screen === 'roll') get('dice').after(get('settings'));      // three screens share one settings panel
-  else get(screen === 'full' ? 'full-top' : 'sheet-screen').prepend(get('settings'));
+  else get({full: 'full-top', bulk: 'bulk-top'}[screen] ?? 'sheet-screen').prepend(get('settings'));
+  if (screen === 'bulk') get('settings').prepend(get('single-level'), ...document.querySelectorAll('.bulk-choice'));   // the desktop's order
+  else get('settings').append(get('single-level'));
+  for (const choice of document.querySelectorAll('.bulk-choice')) choice.hidden = screen !== 'bulk';
+  for (const id of ['bulk-screen', 'commands']) get(id).inert = working !== null;
   const randomSheet = screen === 'sheet' && state.method === 6;   // OA blend and level only matter there to Method VI
   get('level-range').hidden = screen !== 'full';
-  get('single-level').hidden = !(randomSheet || screen === 'roll');
+  get('single-level').hidden = !(randomSheet || screen === 'roll' || screen === 'bulk');
   get('gender-choice').hidden = screen !== 'roll';
-  get('oa-choice').hidden = !(randomSheet || screen === 'full');
+  get('oa-choice').hidden = !(randomSheet || screen === 'full' || screen === 'bulk');
   get('dual-choice').hidden = screen === 'roll';
   if (screen === 'menu') drawMenu();
   if (screen === 'roll') drawRoll();
   if (screen === 'sheet') { drawSheet(); drawParty(); }
   if (screen === 'expanded' || screen === 'full') drawRoster();
   if (screen === 'full') drawArchetypes();
+  if (screen === 'bulk') drawBulk();
   if (screen === 'slots') drawSlots();
   get('level').value = state.settings.level;
   get('gender').value = state.settings.gender;
@@ -652,19 +770,23 @@ function draw() {
   get('max-level').value = state.settings.max_level;
   get('oa-blend').value = state.settings.oa_blend;
   get('dual-class').checked = state.settings.dual_class;
-  const hint = state.party.length ? '' : {full: 'No party yet. Press G to generate one.', expanded: 'The party is empty.'}[screen];
-  get('message').textContent = state.message || (screen === 'roll' ? rollHint() : hint) || '';
+  const hint = screen === 'bulk' ? (state.bulk.sample ? '' : 'No sample yet. Press G to generate one.')
+    : state.party.length ? '' : {full: 'No party yet. Press G to generate one.', expanded: 'The party is empty.'}[screen];
+  get('message').textContent = working?.text || state.message || (screen === 'roll' ? rollHint() : hint) || '';
   try { sessionStorage.setItem('screen', screen); } catch { /* storage is off: a refresh starts at the menu */ }
   drawCommands();
-  if (focused && mode !== 'name' && mode !== 'dual-class') {
-    [...document.querySelectorAll('[data-key]')].find(node => node.dataset.key === focused)?.focus();
-  }
+  if (focused && mode !== 'name' && mode !== 'dual-class') focusOn(focused);
+  setting?.focus();
+}
+
+function focusOn(key) {
+  [...document.querySelectorAll('[data-key]')].find(node => node.dataset.key === key)?.focus();
 }
 
 // ----------------------------------------------------------------- set-up
 
 document.addEventListener('keydown', event => {
-  if (!state || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!state || working || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === 'Escape' && mode !== 'normal') return setMode('normal');
   if (event.target.type === 'text' || mode === 'name') return;
   if (mode === 'confirm') {
@@ -678,7 +800,7 @@ document.addEventListener('keydown', event => {
   if (mode !== 'normal') return;
   if (event.key === 'Escape') {
     if (screen === 'menu' || screen === 'sheet') return;
-    return show(screen === 'slots' ? 'expanded' : screen === 'roll' ? 'menu' : state.roll ? 'roll' : 'sheet');
+    return show(screen === 'slots' ? 'expanded' : screen === 'roll' || screen === 'bulk' ? 'menu' : state.roll ? 'roll' : 'sheet');
   }
   const match = commands().find(([key]) => key === event.key.toLowerCase());
   if (match?.[2]) {
@@ -692,6 +814,10 @@ get('gender').addEventListener('change', event => send('settings', {gender: even
 get('min-level').addEventListener('change', event => send('settings', {min_level: Number(event.target.value)}));
 get('max-level').addEventListener('change', event => send('settings', {max_level: Number(event.target.value)}));
 get('oa-blend').addEventListener('change', event => send('settings', {oa_blend: event.target.value}));
+get('bulk-race').addEventListener('change', event => send('settings', {bulk_race: event.target.value}));
+get('bulk-charclass').addEventListener('change', event => send('settings', {bulk_charclass: event.target.value}));
+get('bulk-gender').addEventListener('change', event => send('settings', {bulk_gender: event.target.value}));
+get('samplesize').addEventListener('change', event => send('settings', {samplesize: Number(event.target.value)}));
 get('dual-class').addEventListener('change', event => send('settings', {dual_class: event.target.checked}));
 
 (async () => {
@@ -700,8 +826,12 @@ get('dual-class').addEventListener('change', event => send('settings', {dual_cla
     for (const id of ['level', 'min-level', 'max-level']) for (const level of options.levels) get(id).add(new Option(level));
     for (const blend of options.oa_blends) get('oa-blend').add(new Option(blend));
     for (const gender of options.genders) get('gender').add(new Option(gender));
+    for (const gender of options.bulk_genders ?? []) get('bulk-gender').add(new Option(gender));
+    for (const size of options.samplesizes ?? []) get('samplesize').add(new Option(size));
     methods = options.methods;
-    state = await request('/api/state');
+    const reply = await request('/api/state');
+    if (!reply.bulk) throw new Error(OUTDATED);     // a server from before Bulk Test
+    state = reply;
     let last = null;                                // a refresh returns to the same screen; a new tab starts at the menu
     try { last = sessionStorage.getItem('screen'); } catch { /* storage is off */ }
     if (last === 'slots') last = 'expanded';

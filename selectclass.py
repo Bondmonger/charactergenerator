@@ -369,6 +369,8 @@ def return_eligible_races(ch_class):                        # accepts 'Illusioni
 @lru_cache(maxsize=150)
 def weighted_race(ch_class):                                # accepts 'Illusionist'
     race_list, race_df, multi = return_eligible_races(ch_class), race_only_data(), "/" in ch_class
+    if 'Ninja' in ch_class:         # weighted_class() puts Human's ninja combos in the single pool, so weigh them there
+        multi = False               # (only Humans can take them, and Human's multiclass pool is empty: 0 / 0)
     race_dict = dict(zip(race_df.charclass, race_df.modifiedfreq))
     final_dict = {k: race_dict[k]
                   * (multiclass_prob(k) if multi else 1 - multiclass_prob(k))

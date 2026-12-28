@@ -13,6 +13,7 @@ desktop app's, so either program can open them.  Separate players come with acco
 
 import os
 import threading
+import time
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -20,13 +21,15 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 import attributes
+import bulkanalysis
 import datalocus
 import gameservices
 import psionics
 import selectclass
 from character import CharacterEventType
 from gameevents import EventBus
-from generationconfig import DEFAULT_OA_LABEL, GENDER_OPTIONS, LEVEL_OPTIONS, OA_BLEND_OPTIONS, GenerationConfig
+from generationconfig import (DEFAULT_OA_LABEL, GENDER_OPTIONS, LEVEL_OPTIONS, OA_BLEND_OPTIONS, SAMPLESIZE_OPTIONS,
+                              GenerationConfig)
 from party import Party, PartyEventType
 
 PROJECT_FOLDER = os.path.dirname(os.path.abspath(__file__))
@@ -175,6 +178,9 @@ class Session:
         self.selected = None
         self.method = 6                                 # the generation method in use, 1 to 6
         self.roll = None                                # Methods I-V: a Roll waiting for a race and class
+        self.bulk = bulkanalysis.BulkSample()           # Bulk Test: the last sample's statistics
+        self.bulk_settings = None                       # ...what it was generated with
+        self.bulk_view = ('level', None)                # ...and the row and page being broken down
         self.new_character()
 
     def _subscribe(self):                               # same wording as the desktop app's event handlers
@@ -213,6 +219,42 @@ class Session:
         self.method, self.roll = 6, None
         self.unsaved = False                            # freshly rolled: nothing to lose by rolling again
         self.message = 'A new party has been generated'
+
+    def new_bulk_sample(self):
+        """Generate a Bulk Test sample and keep only its statistics.  Bulk units have no event bus and never
+        reach the party, the selected character or a roll in progress."""
+        config = self.config
+        config.set_oa_frequency(config.oa_frequency)
+        start = time.perf_counter()
+        self.bulk = bulkanalysis.BulkSample(gameservices.generate_bulk(config))
+        runtime = time.perf_counter() - start
+        self.bulk_settings = {
+            'units': self.bulk.size, 'level': config.level, 'race': config.bulk_race, 'charclass': config.bulk_charclass,
+            'gender': config.bulk_gender, 'oa_blend': config.oa_blend_label, 'dual_class': config.dual_class_enabled,
+            'runtime_ms': round(1000 * runtime)}
+        self.bulk_view = ('level', None)                # opens on level, as on the desktop
+
+    def set_oa_blend(self, label):
+        """Change the OA blend.  A Bulk Test race or class that the new blend switches off goes back to ANY."""
+        config = self.config
+        config.set_oa_blend_label(label)
+        dropped = []
+        if not bulkanalysis.allowed_by_blend(config.bulk_race, config.oa_frequency):
+            dropped.append(('race', config.bulk_race))
+            config.set_bulk_race(bulkanalysis.ANY)
+        if not bulkanalysis.allowed_by_blend(config.bulk_charclass, config.oa_frequency):
+            dropped.append(('class', config.bulk_charclass))
+            config.set_bulk_charclass(bulkanalysis.ANY)
+        if dropped:
+            kinds, names = (' and '.join(words) for words in zip(*dropped))
+            self.message = f'No {names} at an OA blend of {label}: Bulk Test {kinds} set to ANY'
+
+    def bulk_state(self):
+        config = self.config
+        races, classes = bulkanalysis.filter_choices(config.bulk_race, config.bulk_charclass, config.oa_frequency)
+        return {'race': config.bulk_race, 'charclass': config.bulk_charclass, 'gender': config.bulk_gender,
+                'samplesize': config.samplesize, 'races': races, 'classes': classes, 'sample': self.bulk_settings,
+                'rows': self.bulk.rows(), 'breakdown': self.bulk.breakdown(*self.bulk_view)}
 
     def load(self, name):
         """Load a saved party.  It is opened and checked separately first, so if anything is wrong with the
@@ -269,6 +311,7 @@ class Session:
                 'adjust': classed,
             },
             'dual_class_options': self.dual_class_options(),
+            'bulk': self.bulk_state(),
         }
 
 
@@ -302,6 +345,10 @@ class Settings(BaseModel):                              # only the settings that
     gender: Optional[Literal[tuple(GENDER_OPTIONS)]] = None
     min_level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
     max_level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
+    bulk_race: Optional[str] = None                     # the bulk_ settings and samplesize are Bulk Test's
+    bulk_charclass: Optional[str] = None
+    bulk_gender: Optional[Literal[tuple(bulkanalysis.GENDERS)]] = None
+    samplesize: Optional[Literal[tuple(SAMPLESIZE_OPTIONS)]] = None
 
     @field_validator('oa_blend')
     @classmethod
@@ -345,6 +392,11 @@ class RaceAndClass(BaseModel):
     charclass: str
 
 
+class BulkView(BaseModel):                              # Bulk Test: a row, and the first line to show
+    row: Literal[tuple(bulkanalysis.ROW_KEYS)]
+    start: Optional[int] = Field(default=None, ge=1)    # None = where the row opens
+
+
 class NewName(BaseModel):
     name: str = Field(max_length=40)
 
@@ -370,7 +422,8 @@ def page():
 @app.get('/api/options')
 def options():                                          # fills the page's dropdowns
     return {'levels': LEVEL_OPTIONS, 'oa_blends': list(OA_BLEND_OPTIONS), 'default_oa_blend': DEFAULT_OA_LABEL,
-            'genders': GENDER_OPTIONS, 'methods': METHODS}
+            'genders': GENDER_OPTIONS, 'methods': METHODS, 'bulk_genders': bulkanalysis.GENDERS,
+            'samplesizes': SAMPLESIZE_OPTIONS}
 
 
 @app.get('/api/state')
@@ -382,10 +435,25 @@ def state():
 @app.post('/api/settings')
 def change_settings(settings: Settings):
     def action():
+        config = session.config
+        if settings.oa_blend is not None:               # first, because it narrows the bulk race and class
+            session.set_oa_blend(settings.oa_blend)
+        if settings.bulk_race is not None:              # race and class also narrow each other
+            if settings.bulk_race not in bulkanalysis.filter_choices(
+                    charclass=config.bulk_charclass, oa_frequency=config.oa_frequency)[0]:
+                refuse(f"{settings.bulk_race} isn't a race you can choose here.")
+            config.set_bulk_race(settings.bulk_race)
+        if settings.bulk_charclass is not None:
+            if settings.bulk_charclass not in bulkanalysis.filter_choices(
+                    race=config.bulk_race, oa_frequency=config.oa_frequency)[1]:
+                refuse(f"{settings.bulk_charclass} isn't a class you can choose here.")
+            config.set_bulk_charclass(settings.bulk_charclass)
+        if settings.bulk_gender is not None:
+            config.set_bulk_gender(settings.bulk_gender)
+        if settings.samplesize is not None:
+            config.set_samplesize(settings.samplesize)
         if settings.level is not None:
             session.config.set_level(settings.level)
-        if settings.oa_blend is not None:
-            session.config.set_oa_blend_label(settings.oa_blend)
         if settings.dual_class is not None:
             session.config.dual_class_enabled = settings.dual_class
         if settings.gender is not None:
@@ -550,6 +618,20 @@ def sort_party():
 @app.post('/api/generate-party')
 def generate_party():                                   # replaces the current party
     return command(session.new_party)
+
+
+# ------------------------------------------------------------------ Bulk Test
+
+@app.post('/api/generate-bulk')
+def generate_bulk():                                    # a large sample takes several seconds
+    return command(session.new_bulk_sample)
+
+
+@app.post('/api/bulk-breakdown')
+def bulk_breakdown(view: BulkView):                     # looks at the last sample again; generates nothing
+    def action():
+        session.bulk_view = (view.row, view.start)
+    return command(action)
 
 
 # ---------------------------------------------------------------------- saves

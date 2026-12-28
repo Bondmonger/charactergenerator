@@ -2933,7 +2933,7 @@ class TestDomainHeadlessness(unittest.TestCase):
         'savegamestat.py', 'attributes.py', 'agevalues.py',
         'heightweight.py', 'party.py', 'psionics.py', 'mobstatblock.py',
         'mob_statblock_converter.py', 'charalign.py',
-        'generationconfig.py', 'gameservices.py', 'webapp.py',
+        'generationconfig.py', 'gameservices.py', 'bulkanalysis.py', 'webapp.py',
     ]
 
     def test_no_domain_module_imports_tkinter(self):
@@ -2952,6 +2952,220 @@ class TestDomainHeadlessness(unittest.TestCase):
                     self.assertNotEqual(
                         (node.module or '').split('.')[0], 'tkinter',
                         f"{filename} imports from tkinter")
+
+
+# ===========================================================================
+# BULK TEST STATISTICS (bulkanalysis.py)
+# ===========================================================================
+
+class _FakeWidget:                                      # a tkinter widget that only remembers its text and place
+    def __init__(self, master=None, *args, **options):
+        self.master, self.options, self.children, self.row, self.column = master, options, [], None, None
+        if isinstance(master, _FakeWidget):
+            master.children.append(self)
+
+    def grid(self, row=0, column=0, **_):
+        self.row, self.column = row, column
+
+    def __getattr__(self, name):                        # grid_propagate(), rowconfigure() and so on do nothing
+        return lambda *args, **options: None
+
+    def texts(self, column=0):                          # {row: text}; a later widget covers an earlier one
+        return {child.row: child.options.get('text', '') for child in self.children if child.column == column}
+
+
+def _load_desktop():
+    """Import the real characterinterface.py with tkinter faked, so its own functions run without a screen."""
+    import importlib
+    import gameservices, party, matplotlib.figure             # noqa: loaded normally first, so only the fakes go away
+    fake = mock.MagicMock()
+    fake.Label = fake.Button = fake.Frame = _FakeWidget
+    fakes = {'tkinter': fake, 'matplotlib.backends.backend_tkagg': mock.MagicMock()}
+    with mock.patch.dict(sys.modules, fakes):
+        sys.modules.pop('characterinterface', None)
+        return importlib.import_module('characterinterface')
+
+
+class TestBulkAnalysis(unittest.TestCase):
+    """The web version's Bulk Test must report what the desktop's does for the same characters."""
+
+    @classmethod
+    def setUpClass(cls):
+        import character
+        import generationconfig
+        cls.desktop_module = _load_desktop()
+        units = []
+        for level in (1, 4, 9, 16):
+            units += [character.Character(level, auto_dual_class=True) for _ in range(150)]
+        units += [character.Character(9, race='High Elf', classes=['Fighter', 'Magic User', 'Thief']) for _ in range(30)]
+        units += [character.Character(3, classes=['0-level'], race='Human') for _ in range(2)]
+        wight = character.Character(1)
+        wight.wightify()
+        cls.units = units + [wight]
+        desktop = cls.desktop_module.CharacterInterface.__new__(cls.desktop_module.CharacterInterface)
+        desktop.config = generationconfig.GenerationConfig()
+        desktop.config.set_samplesize(len(cls.units))
+        desktop.selection_frame = _FakeWidget()
+        desktop.selection_body = _FakeWidget()
+        desktop.zoom_frame = _FakeWidget()
+        desktop.create_main_menu_button = lambda location: None
+        with mock.patch.object(cls.desktop_module.gameservices, 'generate_bulk', return_value=cls.units):
+            desktop.bulk_outcome()
+        cls.desktop = desktop
+
+    def setUp(self):
+        import bulkanalysis
+        self.bulkanalysis = bulkanalysis
+        self.sample = bulkanalysis.BulkSample(self.units)
+
+    def desktop_buttons(self):                          # its row buttons, by row number
+        return {child.row: child for child in self.desktop.sub_frame.children if child.options.get('text')}
+
+    def desktop_page(self):                             # what its right-hand side shows: [(share, value), ...]
+        shares, values = self.desktop.frameleft.texts(), self.desktop.frameright.texts()
+        return [(shares[row], values[row]) for row in sorted(shares)]
+
+    @staticmethod
+    def web_page(page):
+        ends = [[(end['share'], end['label'])] if end else [] for end in (page['above'], page['below'])]
+        return ends[0] + [(line['share'], line['value']) for line in page['lines']] + ends[1]
+
+    def assertSamePage(self, key, page):
+        expected = []
+        for share, value in self.desktop_page():
+            if key == 'level' and ' THAN ' in value:    # the desktop shows 3.3333333333333335 here
+                words, number = value.rsplit(' ', 1)
+                value = f'{words} {self.desktop.vulfrac(float(number))}'
+            expected.append((share, value.strip() or '-'))      # a wight's class is blank on the desktop
+        self.assertEqual(self.web_page(page), expected, key)
+
+    def test_labels_and_statistics_match_the_desktop(self):
+        import re
+        rows, buttons = self.sample.rows(), self.desktop_buttons()
+        self.assertEqual({i: row['label'] for i, row in enumerate(rows) if row},
+                         {i: button.options['text'] for i, button in buttons.items()})
+        for column in range(4):
+            shown = self.desktop.dub_frame.texts(column)
+            for i, row in enumerate(rows):
+                text = (row and row['statistics'] or [''] * 4)[column] or ''
+                if text != shown[i]:                    # the desktop's clean-up turns 100.50 into .50
+                    text = re.sub('.00', '', text)
+                self.assertEqual(text, shown[i], (row, column))
+
+    def test_every_breakdown_opens_as_on_the_desktop(self):
+        for i, row in enumerate(self.sample.rows()):
+            if row:
+                self.desktop_buttons()[i].options['command']()
+                self.assertSamePage(row['key'], self.sample.breakdown(row['key']))
+
+    def test_every_page_matches_the_desktop(self):
+        turned = 0
+        for i, row in enumerate(self.sample.rows()):
+            if row is None:
+                continue
+            command = self.desktop_buttons()[i].options['command']
+            recorded = {}
+            with mock.patch.object(self.desktop, 'bulk_buttons', create=True,
+                                   side_effect=lambda *args: recorded.update(args=args)):
+                command()
+            elements, label, by_share = recorded['args']
+            count = len(set(elements))
+            for start in range(1, max(count - 21, 1) + 1):
+                bounds = self.bulkanalysis.page_bounds(start, count)
+                if bounds == (1, count):
+                    continue                            # it all fits on the opening page
+                self.desktop.bulk_buttons(elements, label, by_share, list(bounds))
+                self.assertSamePage(row['key'], self.sample.breakdown(row['key'], start))
+                turned += 1
+        self.assertGreater(turned, 20)
+
+    def test_paging_shows_every_line_once_or_more(self):
+        for key in self.bulkanalysis.ROW_KEYS:
+            everything = [value for value, _ in self.sample._lines[key]]
+            for direction, start in (('below', 1), ('above', 10 ** 6)):
+                seen, page = [], self.sample.breakdown(key, start)
+                while True:
+                    self.assertLessEqual(len(self.web_page(page)), 22)
+                    seen += [line['value'] for line in page['lines']]
+                    if page[direction] is None:
+                        break
+                    page = self.sample.breakdown(key, page[direction]['start'])
+                self.assertEqual(set(seen), set(everything), key)
+
+    def test_every_unit_is_counted(self):               # 0-level units and wights too
+        self.assertEqual(self.sample.size, len(self.units))
+        for key, lines in self.sample._lines.items():
+            self.assertEqual(sum(units for _, units in lines), len(self.units), key)
+        self.assertIn('0-level', dict(self.sample._lines['class']))
+        self.assertIn('-', dict(self.sample._lines['class']))
+
+    def test_level_fractions(self):
+        values = {1: '1', 0: '0', 10: '10', 10 / 3: '3⅓', 3.5: '3½', 11 / 3: '3⅔', 0.5: '½'}
+        for value, text in values.items():
+            self.assertEqual(self.bulkanalysis.level_text(value), text)
+            self.assertEqual(self.desktop.vulfrac(value), text)
+
+    def test_median_keeps_its_hundreds(self):
+        self.assertEqual(self.bulkanalysis.statistics([100, 101]), ['100.500', '100.50', '100', '101'])
+
+    def test_empty_report_has_every_row(self):
+        empty = self.bulkanalysis.BulkSample()
+        self.assertEqual([row and row['label'] for row in empty.rows()], [row and row['label'] for row in self.sample.rows()])
+        for key in self.bulkanalysis.ROW_KEYS:
+            page = empty.breakdown(key)
+            self.assertEqual((page['above'], page['lines'], page['below']), (None, [], None))
+
+    def each_blend(self):                               # sets the engine to each OA blend in turn, then restores it
+        import generationconfig
+        import selectclass
+        self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+        for label in generationconfig.OA_BLEND_OPTIONS:
+            config = generationconfig.GenerationConfig()
+            config.set_oa_blend_label(label)
+            yield label, config
+
+    def test_every_choice_can_be_generated_at_every_blend(self):
+        import gameservices
+        for label, config in self.each_blend():
+            config.set_samplesize(2)
+            races, classes = self.bulkanalysis.filter_choices(oa_frequency=config.oa_frequency)
+            pairs = [('ANY', charclass) for charclass in classes]
+            for race in races[1:]:
+                pairs += [(race, name) for name in self.bulkanalysis.filter_choices(race, 'ANY', config.oa_frequency)[1]]
+            for race, charclass in pairs:
+                config.set_bulk_race(race)
+                config.set_bulk_charclass(charclass)
+                with self.subTest(blend=label, race=race, charclass=charclass):
+                    self.assertEqual(len(gameservices.generate_bulk(config)), 2)
+
+    def test_choices_agree_with_the_generator_weights(self):
+        import selectclass
+        everything = self.bulkanalysis.filter_choices()
+        for label, config in self.each_blend():
+            data = selectclass.race_class_data()
+            weights = dict(zip(data['charclass'], data['modifiedfreq']))
+            for name in everything[0][1:] + everything[1][1:]:
+                drawn = all(weights[part] > 0 for part in name.split('/'))
+                self.assertEqual(self.bulkanalysis.allowed_by_blend(name, config.oa_frequency), drawn, (label, name))
+            if label not in ('0%', '100%'):
+                self.assertEqual(self.bulkanalysis.filter_choices(oa_frequency=config.oa_frequency), everything)
+
+    def test_ninja_combos_are_human_at_any_race(self):  # weighted_race() used to divide 0 by 0 for these
+        import character
+        import selectclass
+        for label, _ in self.each_blend():
+            for partner in ('Bushi', 'Sohei', 'Wu-jen', 'Yakuza'):
+                combo = sorted([partner, 'Ninja'])
+                self.assertGreater(selectclass.weighted_race('/'.join(combo))['Human'], 0, label)
+                self.assertEqual(character.Character(1, classes=combo).race, 'Human')
+
+    def test_filters_narrow_each_other(self):
+        races, classes = self.bulkanalysis.filter_choices()
+        self.assertEqual((races[0], classes[0]), ('ANY', 'ANY'))
+        for race in races[1:]:
+            for charclass in self.bulkanalysis.filter_choices(race=race)[1][1:]:
+                self.assertIn(race, self.bulkanalysis.filter_choices(charclass=charclass)[0])
+        self.assertNotIn('Fighter/Thief', self.bulkanalysis.filter_choices(race='Human')[1])
 
 
 # ===========================================================================
@@ -3261,6 +3475,83 @@ class TestWebApp(unittest.TestCase):
             self.send('load-party', expect=409, slot=slot)
             state = self.client.get('/api/state').json()
             self.assertEqual([m['name'] for m in state['party']], ['Ann'])
+
+    # ----------------------------------------------------------- Bulk Test
+
+    def test_bulk_starts_with_an_empty_report(self):
+        bulk = self.client.get('/api/state').json()['bulk']
+        self.assertIsNone(bulk['sample'])
+        self.assertEqual((len(bulk['rows']), bulk['breakdown']['lines'], bulk['samplesize']), (22, [], 1000))
+
+    def test_bulk_settings_reach_the_service_layer(self):
+        import gameservices
+        self.send('settings', level=5, oa_blend='10%', dual_class=False)
+        self.send('settings', bulk_race='High Elf', bulk_charclass='Fighter', bulk_gender='female', samplesize=125)
+        with mock.patch.object(gameservices, 'generate_bulk', wraps=gameservices.generate_bulk) as service:
+            bulk = self.send('generate-bulk')['bulk']
+        config = service.call_args.args[0]
+        self.assertEqual((config.level, config.bulk_race, config.bulk_charclass, config.bulk_gender, config.samplesize),
+                         (5, 'High Elf', 'Fighter', 'female', 125))
+        runtime = bulk['sample'].pop('runtime_ms')
+        self.assertGreaterEqual(runtime, 0)
+        self.assertEqual(bulk['sample'], {'units': 125, 'level': 5, 'race': 'High Elf', 'charclass': 'Fighter',
+                                          'gender': 'female', 'oa_blend': '10%', 'dual_class': False})
+        for row, value in (('race', 'High Elf'), ('class', 'Fighter'), ('gender', 'female')):
+            page = self.send('bulk-breakdown', row=row)['bulk']['breakdown']
+            self.assertEqual(page['lines'], [{'share': '100.0%', 'value': value}])
+
+    def test_bulk_leaves_everything_else_alone(self):
+        self.fill_party('Ann', 'Bob')
+        self.send('start-method', method=1)
+        before = self.client.get('/api/state').json()
+        members, selected, roll = list(self.session.party), self.session.selected, self.session.roll
+        self.send('settings', samplesize=125)
+        after = self.send('generate-bulk')
+        self.assertEqual(list(self.session.party), members)
+        self.assertIs(self.session.selected, selected)
+        self.assertIs(self.session.roll, roll)
+        for key in before:
+            if key != 'bulk':
+                self.assertEqual(after[key], before[key], key)
+
+    def test_bulk_breakdown_does_not_generate_again(self):
+        import gameservices
+        self.send('settings', samplesize=125)
+        rows = self.send('generate-bulk')['bulk']['rows']
+        with mock.patch.object(gameservices, 'generate_bulk', side_effect=AssertionError('generated again')):
+            for row in ('weight', 'race', 'level'):
+                bulk = self.send('bulk-breakdown', row=row)['bulk']
+                self.assertEqual((bulk['breakdown']['key'], bulk['rows']), (row, rows))
+
+    def test_bulk_rejects_bad_choices(self):
+        self.send('settings', expect=422, samplesize=100000)
+        self.send('settings', expect=422, bulk_gender='random')
+        self.send('settings', expect=409, bulk_race='Klingon')
+        self.send('settings', bulk_race='Human')
+        self.send('settings', expect=409, bulk_charclass='Fighter/Thief')
+        self.send('bulk-breakdown', expect=422, row='shoe size')
+        self.send('bulk-breakdown', expect=422, row='level', start=0)
+
+    def test_blend_narrows_the_bulk_choices(self):
+        bulk = self.send('settings', oa_blend='0%')['bulk']
+        self.assertTrue({'High Elf', 'Human'} <= set(bulk['races']) and 'Korobokuru' not in bulk['races'])
+        self.assertTrue('Fighter' in bulk['classes'] and not {'Samurai', 'Bushi/Ninja'} & set(bulk['classes']))
+        self.send('settings', expect=409, bulk_charclass='Samurai')
+        bulk = self.send('settings', oa_blend='100%')['bulk']
+        self.assertTrue({'Korobokuru', 'Human'} <= set(bulk['races']) and 'High Elf' not in bulk['races'])
+        self.assertTrue({'Samurai', 'Bushi/Ninja'} <= set(bulk['classes']) and 'Fighter' not in bulk['classes'])
+        self.send('settings', expect=409, bulk_race='High Elf')
+
+    def test_blend_change_resets_a_choice_it_switches_off(self):
+        self.send('settings', bulk_race='Human', bulk_charclass='Samurai')
+        state = self.send('settings', oa_blend='0%')
+        self.assertEqual((state['bulk']['race'], state['bulk']['charclass']), ('Human', 'ANY'))
+        self.assertEqual(state['message'], 'No Samurai at an OA blend of 0%: Bulk Test class set to ANY')
+        self.send('settings', bulk_race='High Elf', bulk_charclass='Fighter')
+        self.assertEqual(self.send('settings', oa_blend='10%')['message'], '')
+        state = self.send('settings', oa_blend='100%')
+        self.assertEqual((state['bulk']['race'], state['bulk']['charclass']), ('ANY', 'ANY'))
+        self.assertEqual(state['message'], 'No High Elf and Fighter at an OA blend of 100%: Bulk Test race and class set to ANY')
 
     def test_party_holds_eight(self):
         self.fill_party(*'ABCDEFGH')
