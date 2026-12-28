@@ -8,17 +8,29 @@
   /* Fixed-width text on black in beveled panels, after the desktop chargen and the Gold Box games.
      To try another font, put its name first in the --font list. */
   :root { --font: Consolas, "Cascadia Mono", "Courier New", monospace;
-          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #4d88ff; --bevel: #8a8a8a; }
+          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #33a0ff; --bevel: #8a8a8a; }
   * { box-sizing: border-box; }
-  html { scrollbar-gutter: stable; }     /* nothing shifts when a scrollbar appears */
+  html { scrollbar-gutter: stable; scroll-padding-bottom: 100px; }     /* nothing shifts when a scrollbar appears */
   body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
-  main { max-width: 1240px; margin: 0 auto; padding: 12px; }
+  /* Every screen is as tall as the tallest, Bulk Maker, so the message box and navigation bar never move.
+     In a shorter window they stick to its bottom edge. */
+  main { max-width: 1240px; min-height: 840px; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; }
+  main > * { flex: none; }
+  footer { margin-top: auto; position: sticky; bottom: 0; background: var(--black); }
+  /* Where commands sit just above the navigation bar, messages appear above them, unframed (owner ruling) */
+  footer:has(#commands:not([hidden])) #message { border-color: transparent; }
   [hidden] { display: none !important; }
   #sheet-screen { display: grid; grid-template-columns: 18ch minmax(54ch, 1fr) minmax(38ch, 44ch); grid-template-rows: auto 1fr auto;
                   grid-template-areas: "title title party" "scores details party" "scores details settings"; }
   #full-top { display: grid; grid-template-columns: 1fr 21ch 1fr; }      /* settings, actions, pie: as on the desktop */
   #full-top > div { grid-area: auto; }
-  #full-actions { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 1em; }
+  #full-actions { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1em; }
+  #full-actions .command { text-align: center; }
+  #full-top #settings { align-content: center; gap: 1em; }
+  /* Party Maker and Bulk Maker: only the title and navigation bar are framed (owner ruling); the other borders are
+     there but unseen */
+  #full-top .panel, #full-screen:not([hidden]) ~ #roster, #full-screen:not([hidden]) ~ footer #message,
+  #bulk-top .panel, #bulk-report .panel, #bulk-screen:not([hidden]) ~ footer #message { border-color: transparent; }
   .panel { border: 4px ridge var(--bevel); padding: 6px 10px; min-width: 0; }
   select, input, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
   :focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
@@ -31,12 +43,14 @@
   #party { grid-area: party; }
   #settings { grid-area: settings; display: grid; gap: 4px; }
   #message { min-height: calc(1.25em + 20px); }      /* 20px = the panel's own border and padding */
-  /* Every command button is as wide as the longest label, "Character Sheet".  In the command bar they sit in
-     columns: actions first, then a blank row, then views. */
+  /* Every command button is as wide as the longest label, "Marching Order", plus a space. */
   .command { width: calc(15ch + 8px); padding: 4px; white-space: pre; }
-  #commands { display: grid; grid-template-columns: repeat(auto-fill, calc(15ch + 8px)); gap: 2px 1ch; align-content: start; }
-  #commands .blank-row { grid-column: 1 / -1; height: calc(1.25em + 8px); }      /* as tall as a row of buttons */
-  #commands.asking { display: flex; flex-wrap: wrap; align-items: center; }
+  #commands.asking { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 1ch; padding: 4px 10px; }
+  #commands input { height: 28px; }
+  /* The navigation bar: the same five screens in the same places everywhere (owner ruling).  The commands above
+     it are the same width, so the two rows line up. */
+  #nav, #commands:not(.asking) { display: flex; flex-wrap: wrap; padding: 0; }
+  #nav button, #commands:not(.asking) button { width: 19ch; padding: 8px 0; text-align: center; white-space: pre; }
 
   dl div { display: flex; gap: 1ch; }
   dd { color: var(--bright); }
@@ -51,6 +65,9 @@
   button u { color: var(--green); }             /* green goes somewhere: another screen, a party member, a slot */
   button.action u { color: var(--blue); }       /* blue does something here */
   button:hover, .selected { background: var(--bright); color: var(--black); }
+  #nav .selected { cursor: default; }
+  #nav button:not(.selected):hover { background: #2e2e2e; color: var(--bright); }      /* white is only for the current screen */
+  #nav button:not(.selected):hover u { color: var(--green); }
   button:hover u, .selected u { color: inherit; }
   .unavailable { visibility: hidden; }      /* keeps its place, so the others don't slide */
   #scores button { padding: 0 3px; color: var(--text); }
@@ -61,7 +78,7 @@
   .member span + span { text-align: right; }
   .empty, .heading { color: var(--text); }
 
-  /* Expanded party table, archetype pie and save slots */
+  /* Party Roster table, archetype pie and save slots */
   #roster { overflow-x: auto; }
   /* Column widths are fixed, sized to the longest values the game produces, so they never move when
      the party changes.  The name column takes what's left. */
@@ -72,19 +89,22 @@
   .number { text-align: right; }
   tr.empty span { color: var(--text); padding: 0 2px; }
   #archetypes { display: flex; align-items: center; gap: 4ch; }
-  #pie { width: 112px; height: 112px; border-radius: 50%; flex: none; }
+  #pie { width: 224px; height: 224px; border-radius: 50%; flex: none; }
   .key { display: flex; align-items: center; gap: 1ch; }
   .key i { width: 5ch; height: .8em; }
 
   /* Main menu and Methods I-V */
-  /* The menu: a title, then one full-width button per method */
-  #menu-screen { text-align: center; }
-  #welcome { color: var(--bright); }
+  /* The menu fills the space above the navigation bar in nine equal units: two for the title, which has no
+     border, one full-width button per method, and an empty one at the bottom (owner ruling) */
+  #menu-screen { flex: 1 0 auto; display: grid; grid-template-rows: 2fr repeat(7, 1fr); text-align: center; }
+  #methods { display: contents; }
+  #welcome { display: grid; align-content: center; border-color: transparent; color: var(--bright); }
   #welcome p { color: var(--text); }
   #methods button { display: block; width: 100%; padding: 6px 10px; border: 4px ridge var(--bevel); text-align: center; }
-  #methods strong { display: block; }
+  #methods strong { display: block; margin-bottom: 6px; }
   #methods button:active { border-style: inset; }
-  #menu-screen:not([hidden]) ~ #message:empty { display: none; }
+  #menu-screen:not([hidden]) ~ footer #message { position: absolute; bottom: 100%; width: 100%; background: var(--black); }
+  #menu-screen:not([hidden]) ~ footer #message:empty { display: none; }      /* it appears in the empty unit */
   #roll-top { display: grid; grid-template-columns: 1fr 28ch 21ch; }
   #roll-top #settings { grid-area: auto; align-content: center; }
   #roll-top #settings label { grid-template-columns: 7ch auto; }
@@ -108,13 +128,17 @@
   .choices .picked:disabled, .choices .picked:disabled:hover { background: var(--bright); color: var(--black); }
   .choices button.ruled-out:hover:enabled { color: var(--black); }
 
-  /* Bulk Test: statistics on the left, one row's breakdown on the right, 22 lines each whatever the sample */
+  /* Bulk Maker: statistics on the left, one row's breakdown on the right, 22 lines each whatever the sample */
   #bulk-top { display: grid; grid-template-columns: 1fr 21ch 1fr; }
   #bulk-top > div { grid-area: auto; }
-  #bulk-actions { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; }
-  #bulk-sample { align-content: center; display: grid; }
-  #bulk-sample dt { width: 11ch; flex: none; }
-  #bulk-sample dd { white-space: nowrap; }
+  #bulk-top #settings { grid-auto-rows: 24px; gap: 3px; }       /* fixed, since fonts give the pickers different heights */
+  #bulk-actions { display: flex; flex-direction: column; justify-content: center; align-items: center; }
+  /* Generate Party and Generate Units: the one raised button on their screens */
+  .generate.command { width: auto; padding: 10px 12px; border: 4px outset var(--text); background: #1c1c1c; }
+  .generate:hover { background: var(--bright); }
+  .generate:active { border-style: inset; }
+  /* The last run: two small gray lines at the top left of their frame, as on the desktop (owner ruling) */
+  #bulk-sample { font-size: 8pt; white-space: pre-wrap; }      /* the rest is 12pt */
   #settings .wide-choice select { width: 29ch; }        /* the lists change with each other; their boxes don't */
   #bulk-report { display: grid; grid-template-columns: 1fr 1fr; }
   #bulk-rows, #bulk-breakdown { display: grid; grid-template-rows: repeat(23, 1.25em); align-content: start; overflow-x: auto; }
@@ -132,18 +156,19 @@
   .slots button:disabled { color: #8a8a8a; background: var(--black); cursor: default; }
   .slots button:disabled u { color: inherit; }
 
-  select { border: 1px solid var(--bevel); padding: 1px 4px; }
-  #settings label, .setting { display: grid; grid-template-columns: 16ch auto; gap: 1ch; justify-content: start; align-items: center; }
-  #settings label span, .setting > span:first-child { text-align: right; }
+  select { height: 24px; border: 1px solid var(--bevel); padding: 1px 4px; }
+  #settings label { display: grid; grid-template-columns: 16ch auto; gap: 1ch; justify-content: start; align-items: center; }
+  #settings label span { text-align: right; }
   input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--bright); }
   input[type=text] { border: 1px solid var(--bevel); padding: 3px 6px; width: 30ch; max-width: 100%; }
 
   @media (max-width: 1100px) {
-    main { padding: 6px; }
+    main { padding: 6px; min-height: 100vh; }           /* stacked screens differ in height: use the window's */
     #sheet-screen { grid-template-columns: 18ch 1fr; grid-template-rows: none;
                     grid-template-areas: "title title" "scores details" "party party" "settings settings"; }
     #full-top, #bulk-top { grid-template-columns: 1fr; }
     #bulk-report { grid-template-columns: 60ch 1fr; }
+    #bulk-sample { min-height: calc(3.75em + 20px); }      /* room to wrap */
     .slots { grid-template-columns: repeat(2, 1fr); }
     #roll-top { grid-template-columns: 1fr 21ch; }
     #dice { grid-column: 1 / -1; order: -1; }
@@ -156,6 +181,10 @@
   @media (max-width: 1000px) {
     #bulk-report { grid-template-columns: 1fr; }
   }
+  @media (max-width: 860px) {
+    #nav, #commands { font-size: 14px; }
+    #nav button, #commands:not(.asking) button { width: 16ch; }
+  }
   @media (max-width: 720px) {
     body { font-size: 14px; }
     #sheet-screen { grid-template-columns: 1fr; grid-template-areas: "title" "scores" "details" "party" "settings"; }
@@ -166,9 +195,12 @@
     #dice.twelve { grid-template-columns: 3ch 4ch repeat(12, 2.6ch); justify-content: start; }
     .choices { grid-template-columns: 1fr; }
     .choices > div { height: 16em; }
+    footer { position: static; }                       /* too tall here to cover the page */
+    #bulk-top #settings { grid-auto-rows: auto; }
     #settings .wide-choice { grid-template-columns: 1fr; }       /* label above, so the longest class fits */
     #settings .wide-choice span { text-align: left; }
     .share { grid-template-columns: 7ch 1fr; }
+    #pie { width: 112px; height: 112px; }
     .share.heading > span { text-align: left; }
   }
 </style>
@@ -190,8 +222,8 @@
     <dl id="details" class="panel"></dl>
     <div id="party" class="panel"></div>
     <div id="settings" class="panel">
-      <div id="level-range" class="setting"><span>level range:</span><span class="range"><select id="min-level" aria-label="Lowest level"></select>
-        to <select id="max-level" aria-label="Highest level"></select></span></div>
+      <label class="level-range"><span>minimum level:</span><select id="min-level"></select></label>
+      <label class="level-range"><span>maximum level:</span><select id="max-level"></select></label>
       <label id="oa-choice"><span>OA blend:</span><select id="oa-blend"></select></label>
       <label id="dual-choice"><span>auto dual-class:</span><input type="checkbox" id="dual-class"></label>
       <label id="gender-choice"><span>gender:</span><select id="gender"></select></label>
@@ -203,15 +235,15 @@
     </div>
   </section>
   <section id="full-screen" hidden>
-    <div class="panel">Party Maker</div>
+    <div class="panel">PARTY MAKER</div>
     <div id="full-top"><div id="full-actions" class="panel"></div><div id="archetypes" class="panel"></div></div>
   </section>
   <section id="expanded-screen" hidden>
-    <div class="panel">Expanded Party</div>
+    <div class="panel">Party Roster</div>
   </section>
   <section id="bulk-screen" hidden>
-    <div class="panel">Bulk Test</div>
-    <div id="bulk-top"><div id="bulk-actions" class="panel"></div><dl id="bulk-sample" class="panel"></dl></div>
+    <div class="panel">BULK MAKER</div>
+    <div id="bulk-top"><div id="bulk-actions" class="panel"></div><div id="bulk-sample" class="panel"></div></div>
     <div id="bulk-report"><div id="bulk-rows" class="panel"></div><div id="bulk-breakdown" class="panel"></div></div>
   </section>
   <div id="roster" class="panel" hidden></div>
@@ -219,16 +251,19 @@
     <div id="slots-title" class="panel"></div>
     <div id="slots" class="slots"></div>
   </section>
-  <p id="message" class="panel" role="status"></p>
-  <div id="commands" class="panel"></div>
+  <footer>
+    <p id="message" class="panel" role="status"></p>
+    <div id="commands" class="panel" hidden></div>
+    <nav id="nav" class="panel" aria-label="Screens"></nav>
+  </footer>
 </main>
 <script>
 const get = id => document.getElementById(id);
 const DASH = '-';
 let state = null;       // the last state the server sent
-let screen = 'menu';    // menu, roll (Methods I-V), sheet, expanded (party), full (Party Maker),
-                        // bulk (Bulk Test) or slots (saves)
-let mode = 'normal';    // what the command bar is asking for: normal, name, order, dual-class or confirm
+let screen = 'menu';    // menu, roll (Methods I-V), sheet, expanded (Party Roster),
+                        // full (Party Maker), bulk (Bulk Maker) or slots (saves)
+let mode = 'normal';    // what the command panel is asking for: normal, name, order, dual-class or confirm
 let saves = [];         // the save slots, as last listed by the server
 let slotAction = '';    // what picking a save slot does: save, load or delete
 let question = null;    // in confirm mode: {text, action}
@@ -236,7 +271,7 @@ let methods = [];       // the main menu: {method, name, description}
 let lifted = null;      // Methods I and II: the attribute picked up, waiting for one to swap with
 let picked = null;      // Methods I-IV: the race or class chosen first: {kind: 'races' or 'classes', name}
 let busy = false;
-let working = null;     // while a Bulk Test sample is generated: {text, timer}
+let working = null;     // while a Bulk Maker sample is generated: {text, timer}
 
 const OUTDATED = 'This page and the server are different versions. Stop and restart webapp.py in PyCharm, then refresh this page.';
 
@@ -301,7 +336,7 @@ function show(newScreen) {
   draw();
 }
 
-function confirmFirst(text, action) {               // asks Yes or No in the command bar
+function confirmFirst(text, action) {               // asks Yes or No in the command panel
   question = {text, action};
   setMode('confirm');
 }
@@ -397,53 +432,37 @@ function pickSaveSlot(index) {
 // Each command is [key, label, action].  An underscore marks the letter to underline.  A command that isn't
 // available right now has false for its action: it's hidden but keeps its place, so the others don't slide.
 // A fourth item is 'view' for a command that opens another screen, or names a panel to put the command in.
+// The five main screens are in the navigation bar instead: see SCREENS.
 function commands() {
   const can = state.can, members = state.party.length;
-  const menu = ['e', 'Main M_enu', () => show('menu'), 'view'];
-  if (screen === 'menu') return [
-    ['c', '_Character Sheet', () => show('sheet'), 'view'],
-    ['p', 'Expanded _Party', () => show('expanded'), 'view'],
-    ['m', 'Party _Maker', () => show('full'), 'view'],
-    ['b', '_Bulk Test', () => show('bulk'), 'view']];
-  if (screen === 'bulk') return [
-    ['g', '_Generate Units', generateBulk, 'bulk-actions'],
-    ['m', 'Party _Maker', () => show('full'), 'view'],
-    ['p', 'Expanded _Party', () => show('expanded'), 'view'],
-    ['c', '_Character Sheet', () => show('sheet'), 'view'],
-    menu];
+  if (screen === 'menu' || screen === 'slots') return [];
+  if (screen === 'bulk') return [['g', '_GENERATE UNITS', generateBulk, 'bulk-actions']];
   if (screen === 'roll') return [
-    ['r', '_Reroll', (state.roll.method !== 5 || state.roll.charclass !== null) && (() => send('reroll')), 'roll-actions'],
-    ['p', 'Expanded _Party', () => show('expanded'), 'view'],
-    menu];
-  if (screen === 'slots') return [['b', '_Back', () => show('expanded'), 'view']];
+    ['r', '_Reroll', (state.roll.method !== 5 || state.roll.charclass !== null) && (() => send('reroll')), 'roll-actions']];
   if (screen === 'expanded') return [
     ['s', '_Save Party', members > 0 && (() => openSlots('save'))],
     ['l', '_Load Party', () => openSlots('load')],
     ['d', '_Delete a Save', () => openSlots('delete')],
     ['o', 'S_ort Party', members > 1 && (() => send('sort-party'))],
-    ['m', 'Party _Maker', () => show('full'), 'view'],
-    ['c', '_Character Sheet', () => show('sheet'), 'view'],
-    menu,
     ['t', `Me_thod ${methods[(state.roll?.method ?? 1) - 1].name.slice(7)}`, state.roll !== null && (() => show('roll')), 'view']];      // back to a roll in progress
   if (screen === 'full') return [
-    ['g', '_Generate Party', () => send('generate-party'), 'full-actions'],     // never asks first: a sandbox (owner ruling)
-    ['o', 'S_ort Party', members > 1 && (() => send('sort-party')), 'full-actions'],
-    ['p', 'Expanded _Party', () => show('expanded'), 'view'],
-    ['c', '_Character Sheet', () => show('sheet'), 'view'],
-    menu];
+    ['g', '_GENERATE PARTY', () => send('generate-party'), 'full-actions'],     // never asks first: a sandbox (owner ruling)
+    ['o', 'S_ort Party', members > 1 && (() => send('sort-party')), 'full-actions']];
   return [
     ['c', 'New _Character', newCharacter],
     ['n', '_Name', () => setMode('name')],
-    can.remove ? ['r', '_Remove    ', removeMember]          // padded to the length of Add Member
+    can.remove ? ['r', '_Remove', removeMember]
                : ['a', '_Add Member', can.add && addMember],
     ['d', '_Drain Level', can.drain && (() => send('drain-level'))],
     ['x', 'Award 1000_xp', can.award_xp && (() => send('award-xp'))],
     ['o', 'Marching _Order', can.reorder && (() => setMode('order'))],
-    ['u', 'D_ual Class', state.dual_class_options.length > 0 && dualClass],
-    ['p', 'Expanded _Party', () => show('expanded'), 'view'],
-    ['m', 'Party _Maker', () => show('full'), 'view'],
-    menu];
+    ['u', 'D_ual Class', state.dual_class_options.length > 0 && dualClass]];
 }
+
+// The navigation bar: [key, label, screen].  The current screen is highlighted and its hotkey is off, which is
+// what frees C for New Character on the character sheet.
+const SCREENS = [['e', 'MAIN M_ENU', 'menu'], ['c', '_CHARACTER SHEET', 'sheet'], ['p', '_PARTY ROSTER', 'expanded'],
+                 ['m', 'PARTY _MAKER', 'full'], ['b', '_BULK MAKER', 'bulk']];
 
 async function pickMember(position) {               // a party number: choose a member, or its new place
   if (position >= state.party.length) return;
@@ -465,8 +484,22 @@ function commandButton([key, label, action, kind]) {
     before, element('u', {textContent: after[0]}), after.slice(1));
   button.setAttribute('aria-keyshortcuts', key);
   button.dataset.key = 'command ' + key;
-  button.className = `command${kind === 'view' ? '' : ' action'}${action ? '' : ' unavailable'}`;
+  button.className = `command${kind === 'view' ? '' : ' action'}${action ? '' : ' unavailable'}${key === 'g' ? ' generate' : ''}`;
   return button;
+}
+
+function drawNavigation() {
+  get('nav').replaceChildren(...SCREENS.map(([key, label, target]) => {
+    if (target !== screen) {
+      const button = commandButton([key, label, () => show(target), 'view']);
+      button.dataset.key = `screen ${target}`;
+      return button;
+    }
+    const here = element('button', {type: 'button', className: 'command selected', textContent: label.replace('_', '')});
+    here.setAttribute('aria-current', 'page');
+    here.dataset.key = `screen ${target}`;
+    return here;
+  }));
 }
 
 function fillList(list, rows) {                     // rows = [[label, value, extra nodes...], ...]
@@ -653,7 +686,7 @@ function drawArchetypes() {                         // the pie shows proportions
 }
 
 function drawBulk() {                               // the server sends finished text; this only lays it out
-  const {bulk} = state, sample = bulk.sample ?? {}, dual = {true: 'on', false: 'off'}[sample.dual_class];
+  const {bulk} = state, {sample} = bulk;
   const fill = (id, options, value) => {            // race and class narrow each other
     get(id).replaceChildren(...options.map(option => new Option(option)));
     get(id).value = value;
@@ -662,9 +695,8 @@ function drawBulk() {                               // the server sends finished
   fill('bulk-charclass', bulk.classes, bulk.charclass);
   get('bulk-gender').value = bulk.gender;
   get('samplesize').value = bulk.samplesize;
-  fillList(get('bulk-sample'), [['Units', sample.units], ['Level', sample.level], ['Race', sample.race], ['Class', sample.charclass],
-    ['Gender', sample.gender], ['OA blend', sample.oa_blend], ['Dual-class', dual],
-    ['Runtime', sample.runtime_ms === undefined ? null : `${sample.runtime_ms} ms`]]);
+  get('bulk-sample').textContent = !sample ? '' :
+    `${sample.units.toLocaleString('en-US')} units  level: ${sample.level}  race: ${sample.race}  class: ${sample.charclass}\n${sample.runtime_ms} ms`;
 
   const cells = values => values.map(value => element('span', {textContent: value}));
   get('bulk-rows').replaceChildren(
@@ -711,8 +743,9 @@ function drawCommands() {
     get(id).replaceChildren(...commands().filter(([, , , panel]) => panel === id).map(commandButton));
   }
   const bar = get('commands');
+  bar.hidden = !['sheet', 'expanded', 'slots'].includes(screen);
   if (mode === 'normal') bar.style.minHeight = '';
-  else if (!bar.classList.contains('asking')) bar.style.minHeight = `${bar.offsetHeight}px`;     // a question keeps the bar's height
+  else if (!bar.classList.contains('asking')) bar.style.minHeight = `${bar.offsetHeight}px`;     // a question keeps the panel's height
   bar.classList.toggle('asking', mode !== 'normal');
   const cancel = element('button', {type: 'button', className: 'command', textContent: 'Cancel (Esc)', onclick: () => setMode('normal')});
   if (mode === 'name') {
@@ -734,9 +767,8 @@ function drawCommands() {
     const answer = (label, action) => commandButton([label[1].toLowerCase(), label, action]);
     bar.replaceChildren(question.text, answer('_Yes', question.action), answer('_No', () => setMode('normal')));
   } else {
-    const list = commands(), actions = list.filter(([, , , kind]) => !kind), views = list.filter(([, , , kind]) => kind === 'view');
-    const blankRow = actions.length && views.length ? [element('div', {className: 'blank-row'})] : [];
-    bar.replaceChildren(...actions.map(commandButton), ...blankRow, ...views.map(commandButton));
+    const back = element('button', {type: 'button', className: 'command', textContent: 'Back (Esc)', onclick: () => show('expanded')});
+    bar.replaceChildren(...(screen === 'slots' ? [back] : commands().filter(([, , , kind]) => !kind || kind === 'view').map(commandButton)));
   }
 }
 
@@ -750,9 +782,9 @@ function draw() {
   if (screen === 'bulk') get('settings').prepend(get('single-level'), ...document.querySelectorAll('.bulk-choice'));   // the desktop's order
   else get('settings').append(get('single-level'));
   for (const choice of document.querySelectorAll('.bulk-choice')) choice.hidden = screen !== 'bulk';
-  for (const id of ['bulk-screen', 'commands']) get(id).inert = working !== null;
+  for (const id of ['bulk-screen', 'nav']) get(id).inert = working !== null;
   const randomSheet = screen === 'sheet' && state.method === 6;   // OA blend and level only matter there to Method VI
-  get('level-range').hidden = screen !== 'full';
+  for (const limit of document.querySelectorAll('.level-range')) limit.hidden = screen !== 'full';
   get('single-level').hidden = !(randomSheet || screen === 'roll' || screen === 'bulk');
   get('gender-choice').hidden = screen !== 'roll';
   get('oa-choice').hidden = !(randomSheet || screen === 'full' || screen === 'bulk');
@@ -775,6 +807,7 @@ function draw() {
   get('message').textContent = working?.text || state.message || (screen === 'roll' ? rollHint() : hint) || '';
   try { sessionStorage.setItem('screen', screen); } catch { /* storage is off: a refresh starts at the menu */ }
   drawCommands();
+  drawNavigation();
   if (focused && mode !== 'name' && mode !== 'dual-class') focusOn(focused);
   setting?.focus();
 }
@@ -802,7 +835,9 @@ document.addEventListener('keydown', event => {
     if (screen === 'menu' || screen === 'sheet') return;
     return show(screen === 'slots' ? 'expanded' : screen === 'roll' || screen === 'bulk' ? 'menu' : state.roll ? 'roll' : 'sheet');
   }
-  const match = commands().find(([key]) => key === event.key.toLowerCase());
+  const pressed = event.key.toLowerCase();
+  const match = commands().find(([key]) => key === pressed)
+    ?? SCREENS.filter(([key, , target]) => key === pressed && target !== screen).map(([key, label, target]) => [key, label, () => show(target)])[0];
   if (match?.[2]) {
     event.preventDefault();
     match[2]();
@@ -830,7 +865,7 @@ get('dual-class').addEventListener('change', event => send('settings', {dual_cla
     for (const size of options.samplesizes ?? []) get('samplesize').add(new Option(size));
     methods = options.methods;
     const reply = await request('/api/state');
-    if (!reply.bulk) throw new Error(OUTDATED);     // a server from before Bulk Test
+    if (!reply.bulk) throw new Error(OUTDATED);     // a server from before Bulk Maker
     state = reply;
     let last = null;                                // a refresh returns to the same screen; a new tab starts at the menu
     try { last = sessionStorage.getItem('screen'); } catch { /* storage is off */ }

@@ -2987,7 +2987,7 @@ def _load_desktop():
 
 
 class TestBulkAnalysis(unittest.TestCase):
-    """The web version's Bulk Test must report what the desktop's does for the same characters."""
+    """The web version's Bulk Maker must report what the desktop's Bulk Test does for the same characters."""
 
     @classmethod
     def setUpClass(cls):
@@ -3476,7 +3476,7 @@ class TestWebApp(unittest.TestCase):
             state = self.client.get('/api/state').json()
             self.assertEqual([m['name'] for m in state['party']], ['Ann'])
 
-    # ----------------------------------------------------------- Bulk Test
+    # ---------------------------------------------------------- Bulk Maker
 
     def test_bulk_starts_with_an_empty_report(self):
         bulk = self.client.get('/api/state').json()['bulk']
@@ -3523,6 +3523,13 @@ class TestWebApp(unittest.TestCase):
                 bulk = self.send('bulk-breakdown', row=row)['bulk']
                 self.assertEqual((bulk['breakdown']['key'], bulk['rows']), (row, rows))
 
+    def test_bulk_keeps_the_chosen_row(self):           # owner ruling, 2026-12-28; the desktop goes back to level
+        self.send('settings', samplesize=125)
+        self.assertEqual(self.send('generate-bulk')['bulk']['breakdown']['key'], 'level')
+        self.send('bulk-breakdown', row='weight', start=1)
+        bulk = self.send('generate-bulk')['bulk']
+        self.assertEqual(bulk['breakdown'], self.session.bulk.breakdown('weight'))      # its opening page, not line 1
+
     def test_bulk_rejects_bad_choices(self):
         self.send('settings', expect=422, samplesize=100000)
         self.send('settings', expect=422, bulk_gender='random')
@@ -3546,12 +3553,12 @@ class TestWebApp(unittest.TestCase):
         self.send('settings', bulk_race='Human', bulk_charclass='Samurai')
         state = self.send('settings', oa_blend='0%')
         self.assertEqual((state['bulk']['race'], state['bulk']['charclass']), ('Human', 'ANY'))
-        self.assertEqual(state['message'], 'No Samurai at an OA blend of 0%: Bulk Test class set to ANY')
+        self.assertEqual(state['message'], 'No Samurai at an OA blend of 0%: Bulk Maker class set to ANY')
         self.send('settings', bulk_race='High Elf', bulk_charclass='Fighter')
         self.assertEqual(self.send('settings', oa_blend='10%')['message'], '')
         state = self.send('settings', oa_blend='100%')
         self.assertEqual((state['bulk']['race'], state['bulk']['charclass']), ('ANY', 'ANY'))
-        self.assertEqual(state['message'], 'No High Elf and Fighter at an OA blend of 100%: Bulk Test race and class set to ANY')
+        self.assertEqual(state['message'], 'No High Elf and Fighter at an OA blend of 100%: Bulk Maker race and class set to ANY')
 
     def test_party_holds_eight(self):
         self.fill_party(*'ABCDEFGH')

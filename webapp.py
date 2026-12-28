@@ -178,7 +178,7 @@ class Session:
         self.selected = None
         self.method = 6                                 # the generation method in use, 1 to 6
         self.roll = None                                # Methods I-V: a Roll waiting for a race and class
-        self.bulk = bulkanalysis.BulkSample()           # Bulk Test: the last sample's statistics
+        self.bulk = bulkanalysis.BulkSample()           # Bulk Maker: the last sample's statistics
         self.bulk_settings = None                       # ...what it was generated with
         self.bulk_view = ('level', None)                # ...and the row and page being broken down
         self.new_character()
@@ -221,7 +221,7 @@ class Session:
         self.message = 'A new party has been generated'
 
     def new_bulk_sample(self):
-        """Generate a Bulk Test sample and keep only its statistics.  Bulk units have no event bus and never
+        """Generate a Bulk Maker sample and keep only its statistics.  Bulk units have no event bus and never
         reach the party, the selected character or a roll in progress."""
         config = self.config
         config.set_oa_frequency(config.oa_frequency)
@@ -232,10 +232,10 @@ class Session:
             'units': self.bulk.size, 'level': config.level, 'race': config.bulk_race, 'charclass': config.bulk_charclass,
             'gender': config.bulk_gender, 'oa_blend': config.oa_blend_label, 'dual_class': config.dual_class_enabled,
             'runtime_ms': round(1000 * runtime)}
-        self.bulk_view = ('level', None)                # opens on level, as on the desktop
+        self.bulk_view = (self.bulk_view[0], None)  # keeps the chosen row, from its opening page
 
     def set_oa_blend(self, label):
-        """Change the OA blend.  A Bulk Test race or class that the new blend switches off goes back to ANY."""
+        """Change the OA blend.  A Bulk Maker race or class that the new blend switches off goes back to ANY."""
         config = self.config
         config.set_oa_blend_label(label)
         dropped = []
@@ -247,7 +247,7 @@ class Session:
             config.set_bulk_charclass(bulkanalysis.ANY)
         if dropped:
             kinds, names = (' and '.join(words) for words in zip(*dropped))
-            self.message = f'No {names} at an OA blend of {label}: Bulk Test {kinds} set to ANY'
+            self.message = f'No {names} at an OA blend of {label}: Bulk Maker {kinds} set to ANY'
 
     def bulk_state(self):
         config = self.config
@@ -345,7 +345,7 @@ class Settings(BaseModel):                              # only the settings that
     gender: Optional[Literal[tuple(GENDER_OPTIONS)]] = None
     min_level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
     max_level: Optional[int] = Field(default=None, ge=LEVEL_OPTIONS[0], le=LEVEL_OPTIONS[-1])
-    bulk_race: Optional[str] = None                     # the bulk_ settings and samplesize are Bulk Test's
+    bulk_race: Optional[str] = None                     # the bulk_ settings and samplesize are Bulk Maker's
     bulk_charclass: Optional[str] = None
     bulk_gender: Optional[Literal[tuple(bulkanalysis.GENDERS)]] = None
     samplesize: Optional[Literal[tuple(SAMPLESIZE_OPTIONS)]] = None
@@ -392,7 +392,7 @@ class RaceAndClass(BaseModel):
     charclass: str
 
 
-class BulkView(BaseModel):                              # Bulk Test: a row, and the first line to show
+class BulkView(BaseModel):                              # Bulk Maker: a row, and the first line to show
     row: Literal[tuple(bulkanalysis.ROW_KEYS)]
     start: Optional[int] = Field(default=None, ge=1)    # None = where the row opens
 
@@ -620,7 +620,7 @@ def generate_party():                                   # replaces the current p
     return command(session.new_party)
 
 
-# ------------------------------------------------------------------ Bulk Test
+# ----------------------------------------------------------------- Bulk Maker
 
 @app.post('/api/generate-bulk')
 def generate_bulk():                                    # a large sample takes several seconds
