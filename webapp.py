@@ -6,17 +6,19 @@ http://127.0.0.1:8000 in a browser.  To stop it, press the red Stop button in Py
 There are no game rules here.  Every command calls gameservices or Party, the same code the desktop
 app uses, and every reply is the whole screen (Session.state), which webpage.html then draws.
 
-There is one Session, held in memory: whoever opens the page shares the same party, and it is lost
-when the server stops unless it's saved.  Saves go in the same "party" folder, in the same format, as the
-desktop app's, so either program can open them.  Separate players come with accounts and the database.
+Each browser gets a Session of its own, held in memory and found again by a cookie (see Sessions).  It is
+lost when the server stops, or after a day without use, unless the party is saved.  For now everyone still
+shares the eight save slots, which go in the same "party" folder, in the same format, as the desktop app's.
+Separate saves come with accounts and the database.
 """
 
 import os
+import secrets
 import threading
 import time
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,6 +39,10 @@ PAGE_PATH = os.path.join(PROJECT_FOLDER, 'webpage.html')
 SAVE_FOLDER = os.path.join(PROJECT_FOLDER, 'party')     # shared with the desktop app
 SAVE_SLOTS = 8
 ATTRIBUTES = ('Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com')
+SESSION_COOKIE = 'chargen_session'
+SESSION_LIFETIME = 24 * 60 * 60                         # seconds without use before a session is dropped
+COOKIE_LIFETIME = 30 * 24 * 60 * 60                     # longer, so a page left open can be told its session is gone
+MAX_SESSIONS = 500                                      # past this, the one unused for longest is dropped
 XP_AWARD = 1000                                         # the desktop app's "Award 1000xp" button
 
 
@@ -163,12 +169,15 @@ class Roll:
 
 
 # ===========================================================================
-# THE SESSION: one party, one selected character, one set of settings
+# THE SESSION: one browser's party, selected character and settings
 # ===========================================================================
+
+# One command at a time, whoever sends it: the rules engine keeps a single OA blend for the whole program.
+engine_lock = threading.Lock()
+
 
 class Session:
     def __init__(self):
-        self.lock = threading.Lock()                    # one command at a time (also guards the shared OA blend)
         self.event_bus = EventBus()
         self.party = Party(event_bus=self.event_bus)
         self.config = GenerationConfig()
@@ -181,7 +190,14 @@ class Session:
         self.bulk = bulkanalysis.BulkSample()           # Bulk Maker: the last sample's statistics
         self.bulk_settings = None                       # ...what it was generated with
         self.bulk_view = ('level', None)                # ...and the row and page being broken down
+        self.sync_blend()
         self.new_character()
+
+    def sync_blend(self):
+        """Give the rules engine this session's OA blend, since the last command may have been someone else's.
+        Setting it empties the engine's caches, so it's only done when the blend is different."""
+        if selectclass._oa_multiplier != self.config.oa_frequency:
+            self.config.set_oa_frequency(self.config.oa_frequency)
 
     def _subscribe(self):                               # same wording as the desktop app's event handlers
         def show(event_type, text):
@@ -197,7 +213,6 @@ class Session:
         show(PartyEventType.MEMBER_REMOVED, lambda d: f"{d['name']} has been removed from the party")
 
     def new_character(self):
-        self.config.set_oa_frequency(self.config.oa_frequency)      # re-syncs the engine-wide blend
         self.selected = gameservices.generate_character(self.config, event_bus=self.event_bus)
         self.method, self.roll = 6, None
 
@@ -213,7 +228,6 @@ class Session:
         self.roll = None
 
     def new_party(self):
-        self.config.set_oa_frequency(self.config.oa_frequency)
         gameservices.generate_party(self.config, self.party, self.event_bus)
         self.selected = self.party.get_member(0)
         self.method, self.roll = 6, None
@@ -224,7 +238,6 @@ class Session:
         """Generate a Bulk Maker sample and keep only its statistics.  Bulk units have no event bus and never
         reach the party, the selected character or a roll in progress."""
         config = self.config
-        config.set_oa_frequency(config.oa_frequency)
         start = time.perf_counter()
         self.bulk = bulkanalysis.BulkSample(gameservices.generate_bulk(config))
         runtime = time.perf_counter() - start
@@ -308,7 +321,39 @@ class Session:
         }
 
 
-session = Session()
+class Sessions:
+    """Every open session, by the random ID in its browser's cookie.  Hold engine_lock to use this."""
+
+    def __init__(self):
+        self._sessions = {}                             # ID: (session, when last used), least recently used first
+
+    def __len__(self):
+        return len(self._sessions)
+
+    def add(self, session):
+        session_id = secrets.token_urlsafe(32)          # unguessable: knowing the ID is what opens the session
+        self._sessions[session_id] = (session, time.monotonic())
+        self._drop_unused()
+        return session_id
+
+    def find(self, session_id):                         # None if there's no such session, or it went unused too long
+        self._drop_unused()
+        if session_id not in self._sessions:
+            return None
+        session, _ = self._sessions.pop(session_id)
+        self._sessions[session_id] = (session, time.monotonic())        # now the most recently used
+        return session
+
+    def _drop_unused(self):
+        oldest_allowed = time.monotonic() - SESSION_LIFETIME
+        while self._sessions:
+            session_id, (_, last_used) = next(iter(self._sessions.items()))
+            if last_used >= oldest_allowed and len(self._sessions) <= MAX_SESSIONS:
+                break
+            del self._sessions[session_id]
+
+
+sessions = Sessions()
 app = FastAPI(title="1E AD&D Character Generator")
 
 
@@ -316,9 +361,37 @@ def refuse(reason):                                     # the command isn't avai
     raise HTTPException(status_code=409, detail=reason)
 
 
-def command(action, changes_party=False):
+def open_session(request, response, replace_lost):
+    """The session belonging to the browser that sent this request; a browser's first request starts one."""
+    session_id = request.cookies.get(SESSION_COOKIE)
+    with engine_lock:
+        session = sessions.find(session_id)
+        if session is None:
+            if session_id and not replace_lost:
+                refuse('Your session has ended, so the party on this page is no longer on the server. '
+                       'Refresh the page to start a new one.')
+            session = Session()
+            session_id = sessions.add(session)
+    response.set_cookie(SESSION_COOKIE, session_id, max_age=COOKIE_LIFETIME, httponly=True, samesite='lax',
+                        secure=request.url.scheme == 'https')
+    return session
+
+
+def session_for_page(request: Request, response: Response):         # opening the page replaces a lost session
+    return open_session(request, response, replace_lost=True)
+
+
+def session_for_command(request: Request, response: Response):      # a command doesn't: it was meant for the old party
+    return open_session(request, response, replace_lost=False)
+
+
+Visitor = Annotated[Session, Depends(session_for_command)]          # what each command's route asks for
+
+
+def command(session, action, changes_party=False):
     """Run one command against the session and return the updated screen."""
-    with session.lock:
+    with engine_lock:
+        session.sync_blend()
         session.message = ''
         was_member = session.selected in session.party
         action()
@@ -420,13 +493,13 @@ def options():                                          # fills the page's dropd
 
 
 @app.get('/api/state')
-def state():
-    with session.lock:
+def state(session: Annotated[Session, Depends(session_for_page)]):
+    with engine_lock:
         return session.state()
 
 
 @app.post('/api/settings')
-def change_settings(settings: Settings):
+def change_settings(settings: Settings, session: Visitor):
     def action():
         config = session.config
         if settings.oa_blend is not None:               # first, because it narrows the bulk race and class
@@ -455,190 +528,190 @@ def change_settings(settings: Settings):
             session.config.set_min_level(settings.min_level)
         if settings.max_level is not None:
             session.config.set_max_level(settings.max_level)
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/generate-character')
-def generate_character():
-    return command(session.new_character)
+def generate_character(session: Visitor):
+    return command(session, session.new_character)
 
 
 # ---------------------------------------------------------------- Methods I-V
 
-def current_roll(*methods):                             # the roll in progress, if it's from one of these methods
+def current_roll(session, *methods):                    # the roll in progress, if it's from one of these methods
     if session.roll is None or session.roll.method not in methods:
         refuse('Choose a method and roll first.')
     return session.roll
 
 
 @app.post('/api/start-method')
-def start_method(choice: Method):
-    return command(lambda: session.start_method(choice.method))
+def start_method(choice: Method, session: Visitor):
+    return command(session, lambda: session.start_method(choice.method))
 
 
 @app.post('/api/reroll')
-def reroll():                                           # Method V keeps its class
+def reroll(session: Visitor):                           # Method V keeps its class
     def action():
-        roll = current_roll(1, 2, 3, 4, 5)
+        roll = current_roll(session, 1, 2, 3, 4, 5)
         session.roll = Roll(roll.method, roll.charclass)
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/swap-attributes')
-def swap_attributes(swap: Swap):
+def swap_attributes(swap: Swap, session: Visitor):
     def action():
-        scores = current_roll(1, 2).scores
+        scores = current_roll(session, 1, 2).scores
         scores[swap.first], scores[swap.second] = scores[swap.second], scores[swap.first]
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/choose-set')
-def choose_set(choice: SetChoice):
+def choose_set(choice: SetChoice, session: Visitor):
     def action():
-        current_roll(4).chosen = choice.chosen
-    return command(action)
+        current_roll(session, 4).chosen = choice.chosen
+    return command(session, action)
 
 
 @app.post('/api/choose-class')
-def choose_class(choice: ClassChoice):                  # Method V: rolls for this class
+def choose_class(choice: ClassChoice, session: Visitor):  # Method V: rolls for this class
     def action():
-        if current_roll(5).charclass is not None:       # Method V only moves forward (owner ruling)
+        if current_roll(session, 5).charclass is not None:       # Method V only moves forward (owner ruling)
             refuse('A class has already been chosen.')
         if choice.charclass not in Roll(5).choices()[1]:
             refuse(f"{choice.charclass} isn't a class you can choose.")
         session.roll = Roll(5, choice.charclass)
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/create-character')
-def create_character(choice: RaceAndClass):
+def create_character(choice: RaceAndClass, session: Visitor):
     def action():
-        if (choice.race, choice.charclass) not in current_roll(1, 2, 3, 4, 5).choices()[2]:
+        if (choice.race, choice.charclass) not in current_roll(session, 1, 2, 3, 4, 5).choices()[2]:
             refuse(f"These attributes don't qualify for {choice.race} {choice.charclass}.")
         session.create_character(choice.race, choice.charclass)
-    return command(action)
+    return command(session, action)
 
 
 # ----------------------------------------------------------- the sheet and party
 
 @app.post('/api/select')
-def select(slot: Position):
+def select(slot: Position, session: Visitor):
     def action():
         member = session.party.get_member(slot.position)
         if member is None:
             refuse('That party slot is empty.')
         session.selected = member
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/rename')
-def rename(new: NewName):
-    return command(lambda: gameservices.rename(session.selected, new.name.strip()), changes_party=True)
+def rename(new: NewName, session: Visitor):
+    return command(session, lambda: gameservices.rename(session.selected, new.name.strip()), changes_party=True)
 
 
 @app.post('/api/adjust-attribute')
-def adjust_attribute(change: Adjustment):
+def adjust_attribute(change: Adjustment, session: Visitor):
     def action():
         if not is_classed(session.selected):
             refuse("This unit's attributes can't be changed yet.")
         gameservices.adjust_attribute(session.selected, change.attribute, change.adjustment)
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/drain-level')
-def drain_level():
+def drain_level(session: Visitor):
     def action():
         if not session.selected.display_class:
             refuse('This unit has no levels to drain.')
         gameservices.drain_level(session.selected)
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/award-xp')
-def award_xp():
+def award_xp(session: Visitor):
     def action():
         if not is_classed(session.selected):
             refuse("This unit can't gain experience.")
         _, promoted = gameservices.award_xp(session.selected, XP_AWARD, config=session.config)
         if promoted:
             session.describe_transition()
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/dual-class')
-def choose_dual_class(choice: Destination):
+def choose_dual_class(choice: Destination, session: Visitor):
     def action():
         if choice.destination not in session.dual_class_options():
             refuse(f"{choice.destination} isn't available to this character.")
         gameservices.choose_dual_class(session.selected, choice.destination)
         session.describe_transition()
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/add-member')
-def add_member():
+def add_member(session: Visitor):
     def action():
         if not session.party.add_member(session.selected):
             refuse('The party is full, or this character is already in it.')
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/remove-member')
-def remove_member():                                    # then starts a new character, as the desktop app does
+def remove_member(session: Visitor):                    # then starts a new character, as the desktop app does
     def action():
         if not session.party.remove_member(session.selected):
             refuse("This character isn't in the party.")
         session.start_method(session.method)
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/move-member')
-def move_member(slot: Position):
+def move_member(slot: Position, session: Visitor):
     def action():
         if not session.party.move_member(session.selected, slot.position):
             refuse("This character can't be moved there.")
-    return command(action, changes_party=True)
+    return command(session, action, changes_party=True)
 
 
 @app.post('/api/sort-party')
-def sort_party():
+def sort_party(session: Visitor):
     def action():
         session.party.sort_by_combat_value()
         session.message = 'The party has been sorted by combat value'
-    return command(action)                              # not an unsaved change: sorting again costs nothing
+    return command(session, action)                     # not an unsaved change: sorting again costs nothing
 
 
 @app.post('/api/generate-party')
-def generate_party():                                   # replaces the current party
-    return command(session.new_party)
+def generate_party(session: Visitor):                   # replaces the current party
+    return command(session, session.new_party)
 
 
 # ----------------------------------------------------------------- Bulk Maker
 
 @app.post('/api/generate-bulk')
-def generate_bulk():                                    # a large sample takes several seconds
-    return command(session.new_bulk_sample)
+def generate_bulk(session: Visitor):                    # a large sample takes several seconds
+    return command(session, session.new_bulk_sample)
 
 
 @app.post('/api/bulk-breakdown')
-def bulk_breakdown(view: BulkView):                     # looks at the last sample again; generates nothing
+def bulk_breakdown(view: BulkView, session: Visitor):   # looks at the last sample again; generates nothing
     def action():
         session.bulk_view = (view.row, view.start)
-    return command(action)
+    return command(session, action)
 
 
 # ---------------------------------------------------------------------- saves
 
 @app.get('/api/saves')
 def saves():
-    with session.lock:
+    with engine_lock:
         dates = gameservices.list_saves(location=SAVE_FOLDER)
     names = [f'Slot {number}' for number in range(1, SAVE_SLOTS + 1)]
     return [{'name': name, 'saved': dates[name] if name in dates else None} for name in names]
 
 
 @app.post('/api/save-party')
-def save_party(slot: Slot):                             # overwrites; the page asks first
+def save_party(slot: Slot, session: Visitor):           # overwrites; the page asks first
     def action():
         if session.party.is_empty():
             refuse('There is no party to save.')
@@ -646,11 +719,11 @@ def save_party(slot: Slot):                             # overwrites; the page a
             refuse(f"{slot.save_name} couldn't be saved. The details are in PyCharm's Run window.")
         session.unsaved = False
         session.message = f'The party has been saved in {slot.save_name}'
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/load-party')
-def load_party(slot: Slot):
+def load_party(slot: Slot, session: Visitor):
     def action():
         if slot.save_name not in gameservices.list_saves(location=SAVE_FOLDER):
             refuse(f'{slot.save_name} is empty.')
@@ -660,16 +733,16 @@ def load_party(slot: Slot):
             print(f'Could not load {slot.save_name}: {error!r}')
             refuse(f"{slot.save_name} couldn't be opened, so your current party is unchanged. "
                    f"The details are in PyCharm's Run window.")
-    return command(action)
+    return command(session, action)
 
 
 @app.post('/api/delete-save')
-def delete_save(slot: Slot):                            # the page asks first
+def delete_save(slot: Slot, session: Visitor):          # the page asks first
     def action():
         if not gameservices.delete_save(slot.save_name, location=SAVE_FOLDER):
             refuse(f"{slot.save_name} couldn't be deleted.")
         session.message = f'The save in {slot.save_name} has been deleted'
-    return command(action)
+    return command(session, action)
 
 
 if __name__ == '__main__':

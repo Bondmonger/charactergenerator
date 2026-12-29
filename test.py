@@ -3618,8 +3618,8 @@ class TestWebApp(unittest.TestCase):
         from fastapi.testclient import TestClient
         self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
         self.webapp = webapp
-        self.session = webapp.Session()                 # a fresh party for every test
-        patcher = mock.patch.object(webapp, 'session', self.session)
+        self.sessions = webapp.Sessions()               # no visitors yet
+        patcher = mock.patch.object(webapp, 'sessions', self.sessions)
         patcher.start()
         self.addCleanup(patcher.stop)
         folder = tempfile.TemporaryDirectory()          # never the real save folder
@@ -3628,6 +3628,12 @@ class TestWebApp(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.client = TestClient(webapp.app)
+        self.session = webapp.Session()                 # a fresh party for every test, already open in self.client
+        self.client.cookies.set(webapp.SESSION_COOKIE, self.sessions.add(self.session))
+
+    def new_visitor(self):                              # another browser, with no cookie yet
+        from fastapi.testclient import TestClient
+        return TestClient(self.webapp.app)
 
     def send(self, command, expect=200, **body):
         response = self.client.post('/api/' + command, json=body)
@@ -3676,6 +3682,115 @@ class TestWebApp(unittest.TestCase):
             self.send('settings', expect=422, **settings)
         self.send('adjust-attribute', expect=422, attribute='Exc', adjustment=1)
         self.send('adjust-attribute', expect=422, attribute='Str', adjustment=5)
+
+    # -------------------------------------------- separate browsers, separate sessions
+
+    def test_each_browser_has_its_own_party_and_settings(self):
+        self.fill_party('Ann')
+        self.send('settings', level=9, oa_blend='50%')
+        other = self.new_visitor()
+        state = other.get('/api/state').json()
+        self.assertEqual((state['party'], state['settings']['level'], state['settings']['oa_blend']),
+                         ([], 1, '2.5% (default)'))
+        other.post('/api/generate-party', json={})
+        state = self.client.get('/api/state').json()
+        self.assertEqual([m['name'] for m in state['party']], ['Ann'])
+        self.assertEqual(state['settings']['level'], 9)
+        self.assertEqual(len(self.sessions), 2)
+
+    def test_same_browser_keeps_its_session(self):
+        other = self.new_visitor()
+        sheet = other.get('/api/state').json()['sheet']
+        self.assertEqual(other.get('/api/state').json()['sheet'], sheet)
+        self.assertEqual(len(self.sessions), 2)
+
+    def test_page_and_dropdowns_start_no_session(self):
+        other = self.new_visitor()
+        for address in ('/', '/api/options', '/api/saves'):
+            self.assertEqual(other.get(address).status_code, 200)
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_each_command_uses_its_own_oa_blend(self):
+        """The engine has one blend for everyone, so it must be the sender's whenever a command runs."""
+        import gameservices
+        import selectclass
+        other = self.new_visitor()
+        self.send('settings', oa_blend='100%')
+        other.post('/api/settings', json={'oa_blend': '0%'})
+        used = []
+        real = gameservices.generate_character
+
+        def watch(*args, **kwargs):
+            used.append(selectclass._oa_multiplier)
+            return real(*args, **kwargs)
+        with mock.patch.object(gameservices, 'generate_character', watch):
+            for client in (self.client, other, other, self.client):
+                self.assertEqual(client.post('/api/generate-character', json={}).status_code, 200)
+        self.assertEqual(used, [0.0, float('inf'), float('inf'), 0.0])
+
+    def test_browsers_sending_at_once_stay_separate(self):
+        import generationconfig
+        import selectclass
+        from concurrent.futures import ThreadPoolExecutor
+        blends = list(generationconfig.OA_BLEND_OPTIONS.items())
+        real, wrong = self.webapp.Session.new_character, []
+
+        def watch(session):
+            real(session)
+            if selectclass._oa_multiplier != session.config.oa_frequency:
+                wrong.append(session)
+
+        def play(number):
+            client, (label, _) = self.new_visitor(), blends[number % len(blends)]
+            client.post('/api/settings', json={'oa_blend': label, 'level': number + 1})
+            for _ in range(number + 1):                 # each browser ends with a party of a different size
+                client.post('/api/generate-character', json={})
+                client.post('/api/add-member', json={})
+            state = client.get('/api/state').json()
+            return len(state['party']), state['settings']['level'], state['settings']['oa_blend']
+        with mock.patch.object(self.webapp.Session, 'new_character', watch):
+            with ThreadPoolExecutor(6) as pool:
+                results = list(pool.map(play, range(6)))
+        self.assertEqual(results, [(n + 1, n + 1, blends[n][0]) for n in range(6)])
+        self.assertEqual(wrong, [])
+
+    def test_unused_session_ends_after_a_day(self):
+        import time
+        self.fill_party('Ann')
+        now = time.monotonic()
+        day = self.webapp.SESSION_LIFETIME
+        with mock.patch.object(self.webapp.time, 'monotonic', return_value=now + day - 60):
+            self.assertEqual(len(self.client.get('/api/state').json()['party']), 1)     # and this counts as use
+        with mock.patch.object(self.webapp.time, 'monotonic', return_value=now + 2 * day - 120):
+            self.assertEqual(len(self.client.get('/api/state').json()['party']), 1)
+        with mock.patch.object(self.webapp.time, 'monotonic', return_value=now + 3 * day):
+            self.assertEqual(self.client.get('/api/state').json()['party'], [])
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_command_for_a_lost_session_is_refused_until_a_refresh(self):
+        """After a server restart, an open page still shows the old party: a command mustn't hit a new one."""
+        self.fill_party('Ann')
+        with mock.patch.object(self.webapp, 'sessions', self.webapp.Sessions()):
+            reply = self.send('save-party', expect=409, slot=1)
+            self.assertIn('Refresh the page', reply['detail'])
+            self.send('award-xp', expect=409)
+            self.assertEqual(self.client.get('/api/state').json()['party'], [])
+            self.send('generate-character')
+
+    def test_longest_unused_session_makes_room(self):
+        with mock.patch.object(self.webapp, 'MAX_SESSIONS', 2):
+            second, third = self.new_visitor(), self.new_visitor()
+            second.get('/api/state')
+            self.client.get('/api/state')               # so the second is now the longest unused
+            third.get('/api/state')
+            self.assertEqual(len(self.sessions), 2)
+            self.assertEqual(self.client.post('/api/sort-party', json={}).status_code, 200)
+            self.assertEqual(second.post('/api/sort-party', json={}).status_code, 409)
+
+    def test_session_cookie_is_hidden_from_scripts(self):
+        cookie = self.new_visitor().get('/api/state').headers['set-cookie'].lower()
+        self.assertIn('httponly', cookie)
+        self.assertIn('samesite=lax', cookie)
 
     # ------------------------------------------------------------ the sheet
 
