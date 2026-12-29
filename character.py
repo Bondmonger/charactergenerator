@@ -344,8 +344,15 @@ class Character:
                     'age': self.age[0]})
         return
 
+    def career_xp(self) -> int:
+        """All the xp this character has earned: the active class's, plus whatever is frozen with earlier classes.
+        Only ageing uses it (owner ruling, 2026-12-28); levels only ever count the active class's xp."""
+        frozen = self.dual_class or {}
+        return self.xp + frozen.get('frozen_xp', 0) + frozen.get('fighter_frozen_xp', 0)
+
     def modify_xp(self, adjustment):
-        if self.xp + adjustment >= int(generatecharacter.impending_mean_xp(self.xp)):
+        career_xp = self.career_xp()                    # so a new class doesn't pass the early marks a second time
+        if career_xp + adjustment >= int(generatecharacter.impending_mean_xp(career_xp)):
             self.modify_age(1)
         self.xp += adjustment
         return
@@ -373,88 +380,49 @@ class Character:
     # ------------------------------------------------------------------
 
     def interactive_dual_class_options(self) -> list:
-        """Return valid interactive dual-class destinations, or [] if none.
+        """Return the dual-class destinations open to this character now, or [] if none.  A non-empty list is both
+        the eligibility check and the picker's contents.  The rules are in selectclass.dual_class_decision()."""
+        return selectclass.dual_class_decision(self).options
 
-        Relocated from the UI layer (_dual_class_eligible_ui +
-        initiate_dual_class_ui option assembly).  An empty list means the
-        character is not currently eligible; a non-empty list doubles as
-        the eligibility predicate and the picker contents.
-
-        Bard stage 2→3: Thief|Fighter with intended_class='Bard', Thief
-        level 5–8, Bard minimums met → ['Bard'].
-        Standard + bard stage 1→2: single class, level >= 2 → CSV-driven
-        destinations, plus 'Bard' when bard_track_eligible() (which itself
-        gates race, alignment, minimums, and the Fighter 5–7 window).
-        """
-        lvl = int(max(self.level))
-        # ---- Bard stage 2→3: Thief|Fighter → Bard -----------------------------
-        if (self.intended_class == 'Bard'
-                and self.dual_class is not None
-                and 'fighter_level' not in self.dual_class
-                and 'Thief' in self.classes
-                and 5 <= lvl <= 8
-                and selectclass.bard_eligible(self.attributes)):
-            return ['Bard']
-            # ---- Path (a) stage 1→2: committed Fighter is offered only Bard -------
-        if self.intended_class == 'Bard' and self.dual_class is None:
-            if selectclass.bard_track_eligible(
-                    self.classes[0], self.attributes, self.alignment, self.race, lvl):
-                return ['Bard']
-            return []  # outside Fighter 5–7, or eligibility lost: no other options
-        # ---- Standard + bard stage 1→2 ----------------------------------------
-        if self.dual_class is not None or len(self.classes) != 1 or lvl < 2:
-            return []
-        options = selectclass.dual_class_options(
-            self.classes[0], self.attributes, self.alignment, self.race)
-        if selectclass.bard_track_eligible(
-                self.classes[0], self.attributes, self.alignment, self.race, lvl):
-            options = options + ['Bard']
-        return options
+    def _scores_when(self, career_xp: int, final_xp: int) -> dict:
+        """A generated character's scores back when it had earned this much xp.  Its age is set for its whole budget
+        (final_xp) and never changes here; this only looks back, for the dual-class checks along the way."""
+        years_ago = generatecharacter.ageing_marks_passed(final_xp) - generatecharacter.ageing_marks_passed(career_xp)
+        then = datalocus.age_cat(self.race, self.age[0] - years_ago)[0]
+        now = datalocus.age_cat(self.race, self.age[0])[0]
+        if then == now:
+            return self.attributes
+        scores, caps = dict(self.attributes), datalocus.racial_maximums(self.race)
+        for i, attr in enumerate(('Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com')):
+            uncapped = scores[attr] + self.excess[attr] + datalocus.age_adj(then)[i] - datalocus.age_adj(now)[i]
+            scores[attr] = uncapped if attr == 'Wis' else min(uncapped, caps[i])        # Wis has no racial cap
+        return scores
 
     def _apply_auto_dual_class(self, final_level: int, total_xp: int) -> None:     # probability for generated NPCs to be dual-class
         if len(self.classes) != 1:                                  # only fires for single-class units
             return
-        import selectclass as sc
         original_class = self.classes[0]
-        is_bard_track = (self.intended_class == 'Bard')
+        attrs_list = list(self.attributes.values())
 
-        # ---- Walk Fighter levels 2..final_level; first transition to fire wins ------
-        # Path (a) (intended_class='Bard' at creation): Bard track only, Fighter 5–7 at
-        #   60/60/100; a failed Bard-minimums check at the firing level leaves a Fighter.
-        # Path (b) / standard: (1) normal check at the dualprobs rate, drawing from the
-        #   normal options (Bard never among them); if it fails, (2) a separate Bard check
-        #   at Fighter 5–7 (60/60/100) when bard_track_eligible() passes.
-        # 100% at the window's last level means the track always fires there if the XP
-        # budget reaches it; a budget that stops short of the window never fires.
-        normal = [] if is_bard_track else sc.dual_class_options(original_class, self.attributes, self.alignment,
-                                                                self.race)
+        def _adj(raw, has_bonus):                                   # applies 10/11 if class has bonus, else identity
+            return int(int(raw) * 10 / 11) if has_bonus else int(raw)
+
+        # ---- Walk levels 2..final_level; the first transition to fire wins ------
+        # The rules and odds are in selectclass.dual_class_decision().  Each check uses the character's scores at the
+        # age it was then (owner ruling, 2026-12-28).  A budget that stops short of the Bard window never fires it.
+        table, has_bonus = generatecharacter.return_xp(original_class), generatecharacter.bonus_check(original_class, attrs_list)
         transition_level, destination = None, None
         for lvl in range(2, final_level + 1):
-            bard_prob = 1.0 if lvl == 7 else 0.60
-            if is_bard_track:  # path (a): committed
-                if 5 <= lvl <= 7 and random.random() < bard_prob:
-                    transition_level = lvl
-                    destination = 'Thief' if sc.bard_eligible(self.attributes) else None
-                    break
-                continue
-            prob = sc.dual_class_transition_prob(original_class, lvl)
-            if normal and prob > 0 and random.random() < prob:  # (1) normal check: closes Bard path
-                transition_level, destination = lvl, random.choice(normal)
-                break
-            if (sc.bard_track_eligible(original_class, self.attributes, self.alignment, self.race, lvl)
-                    and random.random() < bard_prob):  # (2) separate Bard check (path b)
-                transition_level, destination = lvl, 'Thief'
-                self.intended_class, is_bard_track = 'Bard', True
+            scores = self._scores_when(_adj(table[lvl - 1], has_bonus), total_xp)
+            destination = selectclass.dual_class_decision(self, lvl, scores).roll()
+            if destination is not None:
+                transition_level = lvl
                 break
         if destination is None:
             return
         self.level = [transition_level]                             # captures unit state ahead of HP history freeze
         self.hp_history = (
             hitpoints.generate_hp([original_class], [transition_level], self.attributes['Con']))
-        attrs_list = list(self.attributes.values())
-
-        def _adj(raw, has_bonus):                                   # applies 10/11 if class has bonus, else identity
-            return int(int(raw) * 10 / 11) if has_bonus else int(raw)
 
         def _overhang(floor, ceil):                                 # lands 1-10% into the level
             return floor + int((ceil - floor) * random.randint(1, 10) / 100)
@@ -468,22 +436,23 @@ class Character:
         # REQUIRED: self.xp must be set before each initiate_dual_class() call, which freezes whatever it holds.
         self.xp = _leg_xp(original_class, transition_level, total_xp)
         remaining_xp = total_xp - self.xp
-        self.initiate_dual_class(destination)                       # destination starts at 0 xp
+        self.initiate_dual_class(destination)                       # starts at 0 xp; 'Bard' means Thief, on the track
 
         # ---- Bard track: second transition (Thief → Bard) --------------------
-        # Fires at Thief 5-8 (50/50/50/100%), only at levels the remaining xp can pay for.
-        if is_bard_track and destination == 'Thief':
+        # Fires at Thief 5-8, only at levels the remaining xp can pay for.
+        if self.intended_class == 'Bard':
             thief_table = generatecharacter.return_xp('Thief')
             thief_bonus = generatecharacter.bonus_check('Thief', attrs_list)
             for lvl in range(5, 9):
-                if remaining_xp < _adj(thief_table[lvl - 1], thief_bonus):
+                thief_xp = _adj(thief_table[lvl - 1], thief_bonus)
+                if remaining_xp < thief_xp:
                     break                                           # never reaches this level: stays a Thief
-                if random.random() < (1.0 if lvl == 8 else 0.50):
-                    if sc.bard_eligible(self.attributes):
-                        self.xp = _leg_xp('Thief', lvl, remaining_xp)
-                        remaining_xp -= self.xp
-                        self.calculate_level(0, uncapped=True)      # resolves Thief level and hp before the freeze
-                        self.initiate_dual_class('Bard')
+                scores = self._scores_when(self.career_xp() + thief_xp, total_xp)
+                if selectclass.dual_class_decision(self, lvl, scores).roll() == 'Bard':
+                    self.xp = _leg_xp('Thief', lvl, remaining_xp)
+                    remaining_xp -= self.xp
+                    self.calculate_level(0, uncapped=True)          # resolves Thief level and hp before the freeze
+                    self.initiate_dual_class('Bard')
                     break
 
         # ---- The last class gets everything that's left -----------------------

@@ -1,3 +1,5 @@
+from bisect import bisect_right
+from functools import lru_cache
 import random
 import datalocus
 
@@ -239,6 +241,15 @@ def pc_xp(level):                                               # returns a rand
     base, increments = base[0][1:28], increments[0][2:28]       # note the differing start points
     value = int(base[level]) + roll(int(increments[level]))     # this is to turn increments[level + 1] to [level]
     return value
+
+
+@lru_cache(maxsize=1)
+def _ageing_marks():                                            # the same MeanSum values impending_mean_xp() uses
+    return tuple(int(mark) for mark in datalocus.return_xp("MeanSum")[0][2:28])
+
+
+def ageing_marks_passed(career_xp):                             # a character ages a year at each mark it passes
+    return bisect_right(_ageing_marks(), career_xp)
 
 
 def impending_mean_xp(xp):                                      # returns the subsequent mean xp threshold (an integer)

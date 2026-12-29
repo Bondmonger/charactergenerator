@@ -3,6 +3,7 @@ import pandas as pd
 import csv
 import datalocus
 from functools import lru_cache
+from typing import NamedTuple, Optional
 import os
 import sys
 
@@ -448,7 +449,7 @@ def bard_track_eligible(original: str, attributes: dict, alignment: str,
 
     Gates: Human or Half-elf, partially-neutral alignment, Bard attribute
     minimums, Fighter level 5–7 (first transition window).
-    Used by the interactive UI to decide whether 'Bard' appears in the picker.
+    Used by dual_class_decision(), below.
     """
     if original != 'Fighter':
         return False
@@ -496,6 +497,57 @@ def bard_eligible(attributes: dict) -> bool:
     """
     return all(attributes.get(attr, 0) >= minimum
                for attr, minimum in bard_mins().items())
+
+
+# ---------------------------------------------------------------------------
+# The dual-class decision
+# ---------------------------------------------------------------------------
+# The one place that says what a character may become at a given level, and how likely it is.  The picker shows
+# decision.options; automatic promotion and generation call decision.roll().  Spec: claude/bard-track-spec.md
+# ---------------------------------------------------------------------------
+
+FIGHTER_TO_BARD_ODDS = {5: 0.60, 6: 0.60, 7: 1.0}               # entering the Bard track, by Fighter level
+THIEF_TO_BARD_ODDS = {5: 0.50, 6: 0.50, 7: 0.50, 8: 1.0}        # finishing it, by Thief level
+
+
+class DualClassDecision(NamedTuple):
+    normal: tuple = ()              # ordinary destinations, such as ('Cleric', 'Thief'); never includes Bard
+    normal_odds: float = 0.0        # the chance that one of them is taken at this level
+    bard: bool = False              # True if the Bard track can be entered, or finished, at this level
+    bard_odds: float = 0.0          # the chance of that, if no ordinary destination was taken first
+
+    @property
+    def options(self) -> list:      # what the picker offers; an empty list means not eligible
+        return list(self.normal) + (['Bard'] if self.bard else [])
+
+    def roll(self) -> Optional[str]:                            # a destination, or None to stay put
+        if self.normal and self.normal_odds > 0 and random.random() < self.normal_odds:
+            return random.choice(self.normal)                   # (1) closes the Bard path
+        if self.bard and random.random() < self.bard_odds:      # (2) a separate roll
+            return 'Bard'
+        return None
+
+
+def dual_class_decision(char, level=None, attributes=None) -> DualClassDecision:
+    """Return what char may become at this level, with these scores (its own, unless others are given).
+
+    A designated Bard is only ever offered Bard.  One who misses the minimums gets no option at that level and is
+    checked again at the next, until the window closes (owner ruling, 2026-12-28)."""
+    level = int(max(char.level)) if level is None else level
+    attributes = char.attributes if attributes is None else attributes
+    committed = char.intended_class == 'Bard'
+    if char.dual_class is not None:                             # only a Bard-track Thief can change class again
+        if (committed and 'fighter_level' not in char.dual_class and 'Thief' in char.classes
+                and level in THIEF_TO_BARD_ODDS and bard_eligible(attributes)):
+            return DualClassDecision(bard=True, bard_odds=THIEF_TO_BARD_ODDS[level])
+        return DualClassDecision()
+    if len(char.classes) != 1 or level < 2:
+        return DualClassDecision()
+    original = char.classes[0]
+    normal = () if committed else tuple(dual_class_options(original, attributes, char.alignment, char.race))
+    bard = bard_track_eligible(original, attributes, char.alignment, char.race, level)
+    return DualClassDecision(normal, dual_class_transition_prob(original, level) if normal else 0.0,
+                             bard, FIGHTER_TO_BARD_ODDS[level] if bard else 0.0)
 
 
 # char_classes = ()

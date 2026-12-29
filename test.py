@@ -2295,7 +2295,7 @@ class TestDualClassEligibleEvent(unittest.TestCase):
 
 
 class _ForcedRandom:
-    """Stand-in for gameservices.random that forces promotion rolls to
+    """Stand-in for selectclass.random that forces promotion rolls to
     succeed and makes destination choice deterministic (first option)."""
     @staticmethod
     def random():
@@ -2325,10 +2325,11 @@ class TestAutoPromotion(unittest.TestCase):
 
     def test_promotion_fires_when_enabled(self):
         import gameservices
+        import selectclass
         from unittest import mock
         ch = make_bard_capable_fighter(level=4)
         self.config.dual_class_enabled = True
-        with mock.patch.object(gameservices, 'random', _ForcedRandom):
+        with mock.patch.object(selectclass, 'random', _ForcedRandom):
             message, promoted = gameservices.award_xp(
                 ch, self._level_up(ch), config=self.config)
         self.assertTrue(message)
@@ -2338,10 +2339,11 @@ class TestAutoPromotion(unittest.TestCase):
 
     def test_promotion_suppressed_when_disabled(self):
         import gameservices
+        import selectclass
         from unittest import mock
         ch = make_bard_capable_fighter(level=4)
         self.config.dual_class_enabled = False
-        with mock.patch.object(gameservices, 'random', _ForcedRandom):
+        with mock.patch.object(selectclass, 'random', _ForcedRandom):
             message, promoted = gameservices.award_xp(
                 ch, self._level_up(ch), config=self.config)
         self.assertTrue(message)
@@ -2855,7 +2857,7 @@ class TestDesignatedBardCreation(unittest.TestCase):
 
 
 class _NeverRandom(_ForcedRandom):
-    """Stand-in for gameservices.random: every sub-100% roll fails."""
+    """Stand-in for selectclass.random: every sub-100% roll fails."""
     @staticmethod
     def random():
         return 0.99
@@ -2870,8 +2872,9 @@ class TestBardPathB(unittest.TestCase):
         """Level one at a time with the auto roll after each gain; stop on
         a transition or at target level.  Returns the promoted destination."""
         import gameservices
+        import selectclass
         from unittest import mock
-        with mock.patch.object(gameservices, 'random', rand):
+        with mock.patch.object(selectclass, 'random', rand):    # where dual_class_decision() rolls
             for _ in range(12):
                 if int(max(ch.level)) >= target:
                     return None
@@ -2917,6 +2920,157 @@ class TestBardPathB(unittest.TestCase):
                                attrib_list=[dict(attrs), {k: 0 for k in attrs}], auto_dual_class=True)
                 self.assertEqual(ch.intended_class, 'Bard')
                 self.assertIsNotNone(ch.dual_class)                 # Thief|Fighter or Bard
+
+
+class TestDualClassDecision(unittest.TestCase):
+    """selectclass.dual_class_decision(): the one copy of the rules, used by the picker, automatic promotion and
+    generation."""
+
+    def decide(self, char, level=None):
+        import selectclass
+        return selectclass.dual_class_decision(char, level)
+
+    def test_bard_odds_and_window_from_fighter(self):
+        ch = make_bard_capable_fighter()
+        for committed in (None, 'Bard'):
+            ch.intended_class = committed
+            odds = {level: self.decide(ch, level).bard_odds for level in range(1, 11)}
+            self.assertEqual({k: v for k, v in odds.items() if v}, {5: 0.6, 6: 0.6, 7: 1.0})
+
+    def test_bard_odds_and_window_from_thief(self):
+        ch = make_bard_capable_fighter()
+        ch.initiate_dual_class('Bard')                      # now a Thief on the Bard track
+        odds = {level: self.decide(ch, level).bard_odds for level in range(1, 11)}
+        self.assertEqual({k: v for k, v in odds.items() if v}, {5: 0.5, 6: 0.5, 7: 0.5, 8: 1.0})
+        ch.intended_class = None                            # an ordinary Thief|Fighter has nowhere else to go
+        self.assertEqual([self.decide(ch, level).options for level in range(1, 11)], [[]] * 10)
+
+    def test_normal_odds_come_from_the_csv(self):
+        import datalocus
+        ch = make_bard_capable_fighter()
+        ch.attributes['Wis'], ch.alignment = 17, 'Neutral Good'         # qualifies for Cleric
+        for level, odds in enumerate(datalocus.dual_class_probs('Fighter'), start=1):
+            decision = self.decide(ch, level)
+            self.assertEqual(decision.normal_odds, odds if level > 1 else 0.0)
+            self.assertEqual('Cleric' in decision.options, level > 1)
+        self.assertEqual(self.decide(ch, 13).normal_odds, 0.0)          # still in the picker, never automatic
+        self.assertIn('Cleric', self.decide(ch, 13).options)
+
+    def test_picker_uses_the_shared_rules(self):
+        ch = make_bard_capable_fighter()
+        ch.attributes['Wis'], ch.alignment = 17, 'Neutral Good'
+        self.assertEqual(ch.interactive_dual_class_options(), self.decide(ch).options)
+        self.assertIn('Cleric', ch.interactive_dual_class_options())
+        self.assertEqual(ch.interactive_dual_class_options()[-1], 'Bard')
+
+    def test_multiclass_and_first_level_have_no_options(self):
+        ch = make_bard_capable_fighter()
+        self.assertEqual(self.decide(ch, 1).options, [])
+        ch.classes = ['Fighter', 'Thief']
+        self.assertEqual(self.decide(ch, 5).options, [])
+
+    def test_designated_bard_tries_again_in_play(self):     # owner ruling, 2026-12-28
+        ch = make_bard_capable_fighter()
+        ch.intended_class = 'Bard'
+        ch.attributes['Wis'] = 14                           # a young adult, one point short
+        self.assertEqual(self.decide(ch, 5).options, [])
+        ch.attributes['Wis'] = 15
+        self.assertEqual(self.decide(ch, 6).options, ['Bard'])
+
+    def test_designated_bard_tries_again_in_generation(self):
+        import selectclass
+        from character import Character
+        from unittest import mock
+        real = selectclass.bard_track_eligible
+        with mock.patch.object(selectclass, 'bard_track_eligible',      # misses at 5th, qualifies from 6th
+                               side_effect=lambda *args: args[-1] >= 6 and real(*args)):
+            for _ in range(20):
+                ch = make_bard_capable_fighter()
+                ch.intended_class, ch.age[0] = 'Bard', 30       # old enough to have been mature throughout
+                Character._apply_auto_dual_class(ch, 9, 200_000)
+                fighter_level = ch.dual_class.get('fighter_level', ch.dual_class['original_level'])
+                self.assertIn(fighter_level, (6, 7))
+
+
+class TestAgeingByCareerXP(unittest.TestCase):
+    """Owner ruling, 2026-12-28: age follows all the xp a character has earned, in every class, so changing class
+    doesn't age it twice.  A generated character's age is set for its whole budget at the start, and each dual-class
+    check looks back to the age and scores it had then."""
+
+    BUDGET = 772_500                                        # 11 marks past the first: a Human who began at 17 is 28
+
+    def veteran(self):
+        ch = make_bard_capable_fighter()
+        ch.attributes.update({'Str': 16, 'Wis': 17})
+        ch.excess = dict.fromkeys(ch.excess, 0)
+        ch.age[0], ch.age[1] = 28, 'mature'
+        return ch
+
+    def test_marks_match_the_play_trigger(self):
+        import generatecharacter as gc
+        for xp in (0, 1, 1812, 1813, 3625, 15874, 15875, 98750, 772_499, 772_500, 2_000_000):
+            next_mark = int(gc.impending_mean_xp(xp))
+            self.assertEqual(gc.ageing_marks_passed(next_mark - 1), gc.ageing_marks_passed(xp))
+            self.assertEqual(gc.ageing_marks_passed(next_mark), gc.ageing_marks_passed(xp) + 1)
+
+    def test_scores_look_back_to_young_adulthood(self):
+        ch = self.veteran()
+        before = (dict(ch.attributes), dict(ch.excess), list(ch.age))
+        young = ch._scores_when(2000, self.BUDGET)          # 18 years old: Wis -1, and no Str +1 yet
+        self.assertEqual((young['Wis'], young['Str'], young['Con']), (16, 15, ch.attributes['Con']))
+        self.assertEqual(ch._scores_when(18_000, self.BUDGET), ch.attributes)       # 21: mature
+        self.assertEqual((ch.attributes, ch.excess, ch.age), before)                # looking back changes nothing
+
+    def test_scores_held_at_the_racial_cap_look_back_correctly(self):
+        ch = self.veteran()
+        ch.attributes['Str'], ch.excess['Str'] = 18, 1      # rolled 18, and the point from maturing was over the cap
+        self.assertEqual(ch._scores_when(2000, self.BUDGET)['Str'], 18)
+
+    def test_young_adult_is_checked_with_young_scores(self):
+        import selectclass
+        ch = self.veteran()
+        ch.alignment = 'Neutral Good'
+        options = {xp: selectclass.dual_class_decision(ch, 3, ch._scores_when(xp, self.BUDGET)).options
+                   for xp in (2000, 18_000)}
+        self.assertNotIn('Cleric', options[2000])
+        self.assertIn('Cleric', options[18_000])
+
+    def test_generated_dual_class_is_no_older_than_its_peers(self):
+        from character import Character
+        dual = 0
+        for _ in range(1500):
+            ch = Character(level=12, race='Human', classes=['Fighter'], auto_dual_class=True)
+            if ch.classes != ['0-level']:
+                self.assertIn(ch.age[0], range(27, 31))     # 15 + d4, plus 11 years, whatever its career
+                dual += ch.dual_class is not None
+        self.assertGreater(dual, 10)
+
+    def test_play_ages_by_total_xp_across_a_class_change(self):
+        import generatecharacter as gc
+        ch = make_bard_capable_fighter(level=1)
+        start, first = ch.age[0], ch.career_xp()
+        while max(ch.level) < 7:
+            ch.award_xp(250)
+        ch.initiate_dual_class('Bard')                      # a Thief, on the Bard track
+        while max(ch.level) < 6:
+            ch.award_xp(250)
+        ch.initiate_dual_class('Bard')
+        while max(ch.level) < 5:
+            ch.award_xp(250)
+        self.assertEqual(ch.classes, ['Bard'])
+        self.assertGreater(ch.career_xp(), ch.xp + ch.dual_class['frozen_xp'])      # all three classes count
+        self.assertEqual(ch.age[0] - start, gc.ageing_marks_passed(ch.career_xp()) - gc.ageing_marks_passed(first))
+
+    def test_multiclass_ages_by_its_one_total(self):
+        import generatecharacter as gc
+        from character import Character
+        ch = Character(level=1, race='High Elf', classes=['Fighter', 'Magic User'])
+        while sorted(ch.classes) != ['Fighter', 'Magic User']:
+            ch = Character(level=1, race='High Elf', classes=['Fighter', 'Magic User'])
+        start, first = ch.age[0], ch.xp
+        while min(ch.level) < 5:
+            ch.award_xp(250)
+        self.assertEqual(ch.age[0] - start, gc.ageing_marks_passed(ch.xp) - gc.ageing_marks_passed(first))
 
 
 # ===========================================================================

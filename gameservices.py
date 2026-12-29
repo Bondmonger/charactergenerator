@@ -98,7 +98,7 @@ def award_xp(char, amount, config=None):
     flags the POSSIBILITY of going dual on eligible units; live characters
     mirror the constructed-character probabilities).
 
-    Odds and sequencing match _apply_auto_dual_class(); see _maybe_auto_promote() and claude/bard-track-spec.md)
+    Odds and sequencing come from selectclass.dual_class_decision(), as they do for generated characters.
 
     Emits through the domain: XP_AWARDED, LEVEL_CHANGED, and
     DUAL_CLASS_ELIGIBLE fire from Character.award_xp(); a promotion then
@@ -113,37 +113,12 @@ def award_xp(char, amount, config=None):
 
 
 def _maybe_auto_promote(char):
-    """Roll for a dual-class transition on a just-leveled character (spec: claude/bard-track-spec.md);
-    apply it on success.  Returns the destination or None.
-
-    Committed Bard track (intended_class='Bard'): only Bard is ever chosen; 60/60/100 at Fighter 5-7,
-    50/50/50/100 at Thief 5-8.  Outside the window, or with eligibility lost, nothing happens.
-    Uncommitted single-class unit: (1) normal check at the dualprobs rate, drawing from the normal options
-    (Bard never among them); if it fails, (2) a separate Bard check at Fighter 5-7 (60/60/100) when
-    bard_track_eligible() passes."""
-    lvl = int(max(char.level))
-    if char.intended_class == 'Bard':
-        if not char.interactive_dual_class_options():   # outside window, or eligibility lost
-            return None
-        prob = (1.0 if lvl == 7 else 0.60) if char.dual_class is None else (1.0 if lvl == 8 else 0.50)
-        if random.random() >= prob:
-            return None
-        choose_dual_class(char, 'Bard')
-        return 'Bard'
-    if char.dual_class is not None or len(char.classes) != 1 or lvl < 2:
-        return None
-    original = char.classes[0]
-    normal = selectclass.dual_class_options(original, char.attributes, char.alignment, char.race)
-    prob = selectclass.dual_class_transition_prob(original, lvl)
-    if normal and prob > 0 and random.random() < prob:         # (1) normal check: closes Bard path
-        destination = random.choice(normal)
+    """Roll for a dual-class transition on a just-leveled character, and apply it on success.  Returns the
+    destination or None.  The rules and odds are in selectclass.dual_class_decision()."""
+    destination = selectclass.dual_class_decision(char).roll()
+    if destination is not None:
         choose_dual_class(char, destination)
-        return destination
-    if selectclass.bard_track_eligible(original, char.attributes, char.alignment, char.race, lvl):
-        if random.random() < (1.0 if lvl == 7 else 0.60):      # (2) separate Bard check (path b)
-            choose_dual_class(char, 'Bard')
-            return 'Bard'
-    return None
+    return destination
 
 
 def choose_dual_class(char, destination):
