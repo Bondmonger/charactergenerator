@@ -8,42 +8,36 @@ def roll(a):  # rolls a single die of "a" sides
     return random.randrange(1, a + 1)
 
 
-def display_classes(ch_classes, dual_class=None):
+def display_classes(ch_classes, former_classes=()):
     """Convert class list to a displayable string.
 
     Single / multiclass: sorted alphabetically, slash-separated.
         ['Fighter', 'Thief'] -> 'Fighter/Thief'
 
-    Dual-class: reverse-chronological (destination first), pipe-separated.
-    Original class gets an asterisk when still inactive (pre-crossover).
-        active classes=['Thief'], original='Fighter', pre-crossover -> 'Thief|Fighter*'
-        active classes=['Thief','Fighter'], original='Fighter', post -> 'Thief|Fighter'
+    Dual-class: active class first, pipe-separated.  The former class gets an asterisk while it's dormant.
+        ['Thief'], having left Fighter            -> 'Thief|Fighter*'
+        ['Thief', 'Fighter'], once past its level -> 'Thief|Fighter'
+
+    Bard: just 'Bard'.
     """
-    if dual_class is None:
+    if len(former_classes) != 1:
         return '/'.join(sorted(ch_classes))
-    destination = dual_class['destination']
-    original    = dual_class['original']
-    crossed     = original in ch_classes        # post-crossover: original reinserted
-    orig_label  = original if crossed else original + '*'
-    return '{}|{}'  .format(destination, orig_label)
+    dormant = '*' if len(ch_classes) == 1 else ''
+    return '{}|{}{}'.format(ch_classes[0], former_classes[0].charclass, dormant)
 
 
-def display_level(levels, dual_class=None):
+def display_level(levels, former_classes=()):
     """Convert level list to a displayable string.
 
-    Single / multiclass: slash-separated, order matches classes list.
+    Single / multiclass: slash-separated, order matches classes list.  Bards show their Bard level.
         [4, 5] -> '4/5'
 
-    Dual-class: pipe-separated, destination level first.
-        [6, 5] where classes=['Thief','Fighter'] -> '6|5'
+    Dual-class: active level first, pipe-separated, whether or not the former class is awake.
+        [6, 5] or [3], having left a 5th-level class -> '6|5' or '3|5'
     """
-    if dual_class is None:
+    if len(former_classes) != 1:
         return '/'.join(str(lv) for lv in levels)
-    # levels list is [destination_level, original_level] post-crossover,
-    # or [destination_level] pre-crossover (original level lives in dual_class dict).
-    dest_level = levels[0]
-    orig_level = dual_class['original_level']
-    return '{}|{}'  .format(dest_level, orig_level)
+    return '{}|{}'.format(levels[0], former_classes[0].level)
 
 
 # regarding attributes.py, here are some improvements we could make down the road

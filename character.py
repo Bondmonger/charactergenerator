@@ -7,6 +7,7 @@ import charalign
 import generatecharacter
 import selectclass
 import datalocus
+from dataclasses import dataclass
 from enum import Enum
 import json
 import os
@@ -25,12 +26,39 @@ def roll(b):  # rolls a single die of "b" sides
     return random.randrange(1, b + 1)
 
 
+@dataclass
+class FormerClass:
+    """A class that a dual-class character has stopped advancing, frozen as it was on the day the character left it.
+
+    Character.former_classes lists them in the order they were left: [] for most characters, [Fighter] for a
+    Thief|Fighter, [Fighter, Thief] for a Bard."""
+    charclass: str
+    level: int
+    xp: int
+    hp_rolls: list          # one roll per level
+    con: int                # the total con bonus on those rolls when it was left
+
+
+def _former_classes_from_dual_class(old) -> list:
+    """Convert the dual_class dict that characters carried in older saves.  A Bard's held both of its earlier classes."""
+    if old is None:
+        return []
+    rolls, con = old['original_hp'][:-1], old['original_hp'][-1]
+    latest = FormerClass(old['original'], old['original_level'], old['frozen_xp'], rolls[0], con[0])
+    if 'fighter_level' not in old:
+        return [latest]
+    fighter_level, fighter_xp = old['fighter_level'], old.get('fighter_frozen_xp')
+    if fighter_xp is None:                              # Bards saved before this key existed: the level's minimum
+        fighter_xp = int(generatecharacter.return_xp('Fighter')[fighter_level - 1])
+    return [FormerClass('Fighter', fighter_level, fighter_xp, rolls[1], con[1]), latest]
+
+
 class Character:
     def __init__(self, level=1, race='', gender='random', classes=(), attrib_list=(), event_bus=None,
                  auto_dual_class=False):
         # start = time.time()
         self.event_bus = event_bus                      # optional EventBus for domain event emission
-        self.dual_class = None                          # populated at transition; see brief for schema
+        self.former_classes = []                        # FormerClass records, oldest first; empty unless dual-class
         self.intended_class = None                      # 'Bard' for bard-track chars only; else None
         self.character_name = ''
         # print("classes: ", classes)
@@ -115,13 +143,6 @@ class Character:
     def award_xp(self, amount: int) -> str:             # awards xp, recalculates level, emits events
         self.modify_xp(amount)
         message = self.calculate_level(0)
-        # Freeze original class at its transition level — it never gains XP after dual-class
-        if self.dual_class is not None:
-            orig = self.dual_class['original']
-            orig_level = self.dual_class['original_level']
-            if orig in self.classes:                    # post-crossover: clamp original back if clobbed
-                idx = self.classes.index(orig)
-                self.level[idx] = orig_level
         if self.event_bus:
             self.event_bus.emit(CharacterEventType.XP_AWARDED, {
                 'character': self, 'name': self.character_name, 'amount': amount, 'total_xp': self.xp})
@@ -139,7 +160,7 @@ class Character:
         return message
 
     def _flatten(self) -> int:      # wrapper preventing multiclass HP halving (for dual-class characters)
-        divisor = 1 if self.dual_class is not None else None
+        divisor = 1 if self.former_classes else None
         return generatecharacter.flatten(self.hp_history, divisor)
 
     def drain_level(self) -> str:                       # drains one level and emits LEVEL_CHANGED event
@@ -191,9 +212,7 @@ class Character:
         if self.attributes['Con'] > max_constitution:
             self.excess['Con'] += self.attributes['Con'] - max_constitution
             self.attributes['Con'] = max_constitution
-        if self.dual_class is not None and 'fighter_level' in self.dual_class:
-            self._recompute_bard_con()                          # Bard stage 3: three-slot con
-        elif self.dual_class is not None:
+        if self.former_classes:
             self._recompute_dual_class_con()
         else:
             hpcalcs = [datalocus.call_hp(c) for c in self.classes]
@@ -203,10 +222,15 @@ class Character:
         self.hp = self._flatten()
         return
 
-    def _recompute_dual_class_con(self):                    # recomputs trailing con bonus list for dual-class chars
-        con = self.attributes['Con']
-        bonus = datalocus.con_hpbonus(con)
-        
+    def _is_bard(self) -> bool:                             # a full Bard: Fighter, then Thief, then Bard
+        return len(self.former_classes) > 1
+
+    def _recompute_dual_class_con(self):                    # recomputes trailing con bonus list for dual-class chars
+        """The active class earns its con bonus (or penalty) only on levels past the class it left most recently.
+        A single former class follows the character's current Con; a Bard's Fighter and Thief bonuses stay as they were
+        when it became a Bard."""
+        bonus = datalocus.con_hpbonus(self.attributes['Con'])
+
         def _class_con(ch_class, absolute_level):
             hpcalcs = datalocus.call_hp(ch_class)           # hpcalcs[1] is 1st level hid dice (Ranger, Monk)
             cap = hpcalcs[6]                                # max con bonus for this class
@@ -215,49 +239,16 @@ class Character:
             raw_mult = hpcalcs[1] + absolute_level - 1      # effective dice count at this level
             multiplier = min(raw_mult, hpcalcs[4])          # cap at name level threshold
             return temp * multiplier
-        dest_class, dest_level = self.classes[0], self.level[0]
-        orig_class, orig_level = self.dual_class['original'], self.dual_class['original_level']
-        if dest_level > orig_level:
-            dest_con = _class_con(dest_class, dest_level) - _class_con(dest_class, orig_level)  # negative at low con
-        else:                                               # no con at or below the original level (without this check,
-            dest_con = 0                                    # a con PENALTY comes out as a bonus: -1 - -9 = +8)
-        orig_con = _class_con(orig_class, orig_level)
-        self.hp_history[-1] = [dest_con, orig_con]
-
-    def _recompute_bard_con(self):                              # recomputes three-slot con list for Bard stage 3
-        """Bard con rules:
-        - Bard slot: 0 until Bard level exceeds original_level (frozen Thief level); then accrues normally.
-        - Thief slot: frozen at transition — read from original_hp[-1][0], never recomputed.
-        - Fighter slot: frozen at transition — read from original_hp[-1][1], never recomputed.
-        Con changes (modify_con) only affect the Bard slot; the frozen slots are immutable.
-        """
-        con = self.attributes['Con']
-        bonus = datalocus.con_hpbonus(con)
-
-        def _class_con(ch_class, absolute_level):
-            hpcalcs = datalocus.call_hp(ch_class)
-            cap = hpcalcs[6]
-            temp = cap if bonus > cap else bonus
-            temp *= hpcalcs[7]
-            raw_mult = hpcalcs[1] + absolute_level - 1
-            multiplier = min(raw_mult, hpcalcs[4])
-            return temp * multiplier
-
-        bard_level  = self.level[0]
-        thief_level = self.dual_class['original_level']         # frozen Thief level
-
-        # Bard con: 0 until bard_level > thief_level, then accrues for levels above thief_level
-        if bard_level > thief_level:
-            bard_con = _class_con('Bard', bard_level) - _class_con('Bard', thief_level)         # negative at low con
+        active, level, last = self.classes[0], self.level[0], self.former_classes[-1]
+        if level > last.level:
+            active_con = _class_con(active, level) - _class_con(active, last.level)     # negative at low con
+        else:                                               # no con at or below the former level (without this check,
+            active_con = 0                                  # a con PENALTY comes out as a bonus: -1 - -9 = +8)
+        if self._is_bard():
+            former_con = [former.con for former in reversed(self.former_classes)]
         else:
-            bard_con = 0
-
-        # Thief and Fighter con are frozen at the moment of the Thief->Bard transition.
-        # original_hp[-1] = [thief_con, fighter_con] as captured in initiate_dual_class().
-        frozen_con  = self.dual_class['original_hp'][-1]
-        thief_con   = frozen_con[0]
-        fighter_con = frozen_con[1]
-        self.hp_history[-1] = [bard_con, thief_con, fighter_con]
+            former_con = [_class_con(last.charclass, last.level)]
+        self.hp_history[-1] = [active_con] + former_con
 
     def modify_wis(self, adjustment):
         max_wisdom = 25                                                                 # removes Wis max in all cases
@@ -308,9 +299,7 @@ class Character:
         if attr in ['Int', 'Dex', 'Com']:           # no special considerations
             self.modify_other_att(adjustment, attr)
         self.calculate_level()
-        next_level_raw = generatecharacter.generate_level(self.attributes, self.classes, self.race, self.xp,
-                                                           self.excess).pop('next_level')
-        self.next_level = [int(next_level_raw[0]), next_level_raw[1]]
+        self._refresh_next_level()
         if attr in ('Int', 'Wis', 'Cha'):           # qualifying attrs: recheck psionic eligibility
             self._recompute_psionics()
         return
@@ -347,8 +336,7 @@ class Character:
     def career_xp(self) -> int:
         """All the xp this character has earned: the active class's, plus whatever is frozen with earlier classes.
         Only ageing uses it (owner ruling, 2026-12-28); levels only ever count the active class's xp."""
-        frozen = self.dual_class or {}
-        return self.xp + frozen.get('frozen_xp', 0) + frozen.get('fighter_frozen_xp', 0)
+        return self.xp + sum(former.xp for former in self.former_classes)
 
     def modify_xp(self, adjustment):
         career_xp = self.career_xp()                    # so a new class doesn't pass the early marks a second time
@@ -458,12 +446,7 @@ class Character:
         # ---- The last class gets everything that's left -----------------------
         self.xp = remaining_xp
         self.calculate_level(0, uncapped=True)
-        if self.classes == ['Bard']:
-            self.display_class = 'Bard'                             # stage 3 displays as 'Bard' only
-            self.display_level = generatecharacter.display_level(self.level)
-        else:
-            self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
-            self.display_level = generatecharacter.display_level(self.level, self.dual_class)
+        self._refresh_display()
         self.hp = self._flatten()
 
     def initiate_dual_class(self, destination: str, starting_xp: int = 0) -> None:
@@ -475,135 +458,84 @@ class Character:
         # intended_class = 'Bard' with an actual destination of Thief.
         # (Relocated from the UI layer — this translation is a domain rule,
         # mirroring the NPC-side interception in selectclass.)
-        if destination == 'Bard' and self.dual_class is None:
+        if destination == 'Bard' and not self.former_classes:
             self.intended_class = 'Bard'
             destination = 'Thief'
-        # Bard second transition fires when post-crossover (two classes); all others require one class.
-        is_bard_second = (destination == 'Bard'
-                          and self.intended_class == 'Bard'
-                          and self.dual_class is not None)
-        if not is_bard_second and len(self.classes) != 1:
+        # A Thief on the Bard track may leave before or after its Fighter levels wake up; all others need one class.
+        finishes_bard_track = destination == 'Bard' and self.intended_class == 'Bard' and bool(self.former_classes)
+        if not finishes_bard_track and len(self.classes) != 1:
             raise ValueError("initiate_dual_class() requires exactly one active class.")
-        original = self.classes[0]      # we freeze and capture hp and xp at the moment of transition
-
-        # ---- Thief → Bard (second bard-track transition) ----------------------
-        # The existing dual_class dict holds the frozen Fighter history from
-        # stage 1.  We carry it forward into the new dict.
-        if destination == 'Bard' and self.intended_class == 'Bard' and self.dual_class is not None:
-            fighter_level = self.dual_class['original_level']          # Fighter level frozen at stage 1
-            thief_level   = max(self.level)                            # Thief level at transition
-            # Post-crossover layout: hp_history = [thief_rolls, fighter_rolls, [thief_con, fighter_con]]
-            thief_rolls   = self.hp_history[0][:]                      # Thief destination rolls
-            fighter_rolls = self.hp_history[1][:]                      # frozen Fighter rolls (already in hp_history)
-            con_list      = self.hp_history[-1]                        # [thief_con, fighter_con]
-            thief_con     = con_list[0]
-            fighter_con   = con_list[1]
-            self.dual_class = {'original': 'Thief', 'destination': 'Bard', 'original_level': thief_level,
-                               'original_hp': [thief_rolls, fighter_rolls, [thief_con, fighter_con]],
-                               'fighter_level': fighter_level, 'intended_class': 'Bard', 'frozen_xp': self.xp,
-                               'fighter_frozen_xp': self.dual_class['frozen_xp']}  # locks Fighter XP, for Bard 1 drains
-            # Bard starts at level 1; first roll is always 0 (accrual begins at 2nd level)
-            self.xp, self.classes, self.level = starting_xp, ['Bard'], [1]
-            self.hp_history = [
-                [0],                                                   # Bard slot: level 1 = 0
-                thief_rolls,                                           # frozen Thief rolls
-                fighter_rolls,                                         # frozen Fighter rolls
-                [0, thief_con, fighter_con],                           # con: Bard=0, Thief frozen, Fighter frozen
-            ]
-            self.hp = self._flatten()
-            self.display_class = 'Bard'             # stage 3 displays as 'Bard' only — not 'Bard|Thief'
-            self.display_level = generatecharacter.display_level(self.level)
-            next_level_raw = generatecharacter.generate_level(
-                self.attributes, self.classes, self.race, self.xp, self.excess).pop('next_level')
-            self.next_level = [int(next_level_raw[0]), next_level_raw[1]]
-            return
-
-        # ---- Standard first dual-class transition -----------------------------
-        self.dual_class = {'original': original, 'destination': destination, 'original_level': max(self.level),
-                           'original_hp': [row[:] for row in self.hp_history], 'frozen_xp': self.xp}
-        self.xp, self.classes, self.level = starting_xp, [destination], [1]     # destination becomes only class
-        frozen_rolls = self.dual_class['original_hp'][:-1]                      # excludes old con list
-        frozen_con   = self.dual_class['original_hp'][-1]                       # preserved original con bonuses
-        # Con list: destination starts at 0 pre-crossover, original is frozen.
-        self.hp_history = [[0], *frozen_rolls, [0] + frozen_con]
+        rolls, con_bonuses = self.hp_history[:-1], self.hp_history[-1]      # both run from newest class to oldest
+        for former, con in zip(reversed(self.former_classes), con_bonuses[1:]):
+            former.con = con                                                # locks in what it's worth today
+        self.former_classes.append(FormerClass(self.classes[0], self.level[0], self.xp, rolls[0][:], con_bonuses[0]))
+        self.xp, self.classes, self.level = starting_xp, [destination], [1]
+        # The new class starts with a 0 roll and no con bonus.  Bards accrue from 2nd level, others from the level after
+        # the one they left; see _rebuild_hp_rolls().
+        self.hp_history = [[0], *self._former_rolls(), [0] + con_bonuses]
         self.hp = self._flatten()
-        self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
-        self.display_level = generatecharacter.display_level(self.level, self.dual_class)
-        next_level_raw = generatecharacter.generate_level(self.attributes, self.classes, self.race, self.xp,
-                                                          self.excess).pop('next_level')
-        self.next_level = [int(next_level_raw[0]), next_level_raw[1]]   # computes next_level for destination class
+        self._refresh_display()
+        self._refresh_next_level()
 
-    def _detect_crossover(self) -> bool:
-        if self.dual_class is None:
-            return False            # non-dual-class unit
-        if 'fighter_level' in self.dual_class:
-            return False            # stage-3 Bard: frozen classes never reinserted into self.classes
-        if max(self.level) <= self.dual_class['original_level']:
-            return False            # destination has not yet exceeded original level
-        if self.dual_class['original'] in self.classes:
-            return False            # already crossed over
-        return True                 # destination level exceeds original_level: reinsertion needed
+    def _former_rolls(self) -> list:                        # copies of the frozen hp rolls, most recent class first
+        return [former.hp_rolls[:] for former in reversed(self.former_classes)]
 
-    def _apply_crossover(self) -> None:                             # reinserts original class and hp_history
-        original, orig_level = self.dual_class['original'], self.dual_class['original_level']
-        self.classes.append(original)                               # appends original class at its frozen level
-        self.level.append(orig_level)
-        dest_rolls = self.hp_history[0]                             # correct mix of zeros and non-zeroes
-        frozen_rolls = self.dual_class['original_hp'][:-1]          # strip old con list
-        self.hp_history = [dest_rolls, *frozen_rolls, [0, 0]]       # placeholder con list for _recompute
-        self._recompute_dual_class_con()                            # both classes live from current Con
-        self.hp = self._flatten()
-        self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
-        self.display_level = generatecharacter.display_level(self.level, self.dual_class)
+    def _refresh_display(self) -> None:
+        self.display_class = generatecharacter.display_classes(self.classes[:], self.former_classes)
+        self.display_level = generatecharacter.display_level(self.level, self.former_classes)
 
-    def _undo_dual_class(self) -> str:                              # reverses dual-class transition on drain to 0
-        # Stage-3 Bard: revert to post-crossover Thief|Fighter, not bare Thief.
-        # original_hp = [thief_rolls, fighter_rolls, [thief_con, fighter_con]]
-        if 'fighter_level' in self.dual_class:
-            thief_level, fighter_level, thief_rolls, fighter_rolls, frozen_con = (
-                self.dual_class['original_level'], self.dual_class['fighter_level'], self.dual_class['original_hp'][0],
-                self.dual_class['original_hp'][1], self.dual_class['original_hp'][2])       # [thief_con, fighter_con]
-            self.classes, self.level, self.hp_history, self.xp = (
-                ['Thief', 'Fighter'], [thief_level, fighter_level], [thief_rolls, fighter_rolls, frozen_con],
-                self.dual_class['frozen_xp'])
-            fighter_xp = self.dual_class.get('fighter_frozen_xp')
-            if fighter_xp is None:  # Bards saved before this key existed:
-                fighter_xp = int(generatecharacter.return_xp('Fighter')[fighter_level - 1])  # Fighter floor
-            # reconstructs Thief|Fighter dual_class dict so post-crossover state retains Fighter as stage 1
-            self.dual_class = {'original': 'Fighter', 'destination': 'Thief', 'original_level': fighter_level,
-                               'original_hp': [fighter_rolls[:], [frozen_con[1]]], 'frozen_xp': fighter_xp}
-            self._recompute_dual_class_con()                        # con may have changed while a Bard
-            self.hp = self._flatten()
-            self.display_class = generatecharacter.display_classes(self.classes[:], self.dual_class)
-            self.display_level = generatecharacter.display_level(self.level, self.dual_class)
-            next_level_raw = generatecharacter.generate_level(  # active class only: passing both
-                self.attributes, [self.classes[0]], self.race,  # classes would price XP as a
-                self.xp, self.excess).pop('next_level')  # Fighter/Thief multiclass
-            self.next_level = [int(next_level_raw[0]), next_level_raw[1]]
-            return '{} reverts to Thief {}|Fighter {}'.format(
-                self.character_name, thief_level, fighter_level)
-
-        original, original_level = self.dual_class['original'], self.dual_class['original_level']
-        self.classes, self.level = [original], [original_level]
-        self.hp_history = self.dual_class['original_hp']            # restored deep copy
-        self.xp, self.dual_class = self.dual_class['frozen_xp'], None
-        self.hp_history = [row[:] for row in self.hp_history[:-1]]  # rolls are restored as frozen, but the con bonus
-        hitpoints.con_bonus(self.hp_history, [datalocus.call_hp(original)], self.attributes['Con'])     # uses current Con
-        self.hp, self.display_class = self._flatten(), generatecharacter.display_classes(self.classes[:])
-        self.display_level = generatecharacter.display_level(self.level)
+    def _refresh_next_level(self) -> None:                  # a dual-class character's xp only counts for its active class
+        classes = self.classes[:1] if self.former_classes else self.classes
         next_level_raw = generatecharacter.generate_level(
-            self.attributes, self.classes, self.race, self.xp, self.excess).pop('next_level')
+            self.attributes, classes, self.race, self.xp, self.excess).pop('next_level')
         self.next_level = [int(next_level_raw[0]), next_level_raw[1]]
-        return '{} reverts to {} {}'.format(self.character_name, original, original_level)
+
+    def _detect_crossover(self) -> bool:                    # True when the former class's abilities should wake up
+        return (len(self.former_classes) == 1               # never for a Bard, which stays plain 'Bard'
+                and len(self.classes) == 1                  # not already awake
+                and self.level[0] > self.former_classes[0].level)
+
+    def _apply_crossover(self) -> None:                     # reinserts the former class at its frozen level
+        former = self.former_classes[0]
+        self.classes.append(former.charclass)
+        self.level.append(former.level)
+        self._recompute_dual_class_con()                    # both classes live from current Con
+        self.hp = self._flatten()
+        self._refresh_display()
+
+    def _detect_dormancy(self) -> bool:                     # True when a drain takes those abilities away again
+        return (len(self.former_classes) == 1 and len(self.classes) > 1
+                and self.level[0] <= self.former_classes[0].level)
+
+    def _apply_dormancy(self) -> None:                      # owner ruling, 2026-12-29; waking up again works as before
+        self.classes, self.level = self.classes[:1], self.level[:1]
+        self._recompute_dual_class_con()
+        self.hp = self._flatten()
+        self._refresh_display()
+
+    def _undo_dual_class(self) -> str:                      # a drain below 1st level returns to the class left last
+        former = self.former_classes.pop()
+        self.classes, self.level, self.xp = [former.charclass], [former.level], former.xp
+        if self.former_classes:                             # a drained Bard is a Thief|Fighter again
+            self.hp_history = [former.hp_rolls[:], *self._former_rolls(), [former.con, self.former_classes[-1].con]]
+            self._recompute_dual_class_con()                # con may have changed while a Bard
+            if self._detect_crossover():                    # the Fighter is awake only if the Thief had passed it
+                self._apply_crossover()
+        else:                                               # rolls are restored as frozen; con uses current Con
+            self.hp_history = [former.hp_rolls[:]]
+            hitpoints.con_bonus(self.hp_history, [datalocus.call_hp(former.charclass)], self.attributes['Con'])
+        self.hp = self._flatten()
+        self._refresh_display()
+        self._refresh_next_level()
+        levels = [(former.charclass, former.level)] + [(past.charclass, past.level) for past in self.former_classes]
+        return '{} reverts to {}'.format(self.character_name, '|'.join('{} {}'.format(*pair) for pair in levels))
 
     def calculate_level(self, adj=0, uncapped=False):           # adj is either -1 or 0 / also updates hit points
-        pre_crossover = (self.dual_class is not None and self.dual_class['original'] not in self.classes)
-        post_crossover = (self.dual_class is not None and self.dual_class['original'] in self.classes)
-        if (pre_crossover or post_crossover) and adj < 0 and self.level[0] + adj < 1:
+        if self.former_classes and adj < 0 and self.level[0] + adj < 1:
             return self._undo_dual_class()          # Dual-classed units drained to zero revert to origin class
-        if not pre_crossover and not post_crossover and max(self.level) + adj < 1:      # normal wight guard
+        if not self.former_classes and max(self.level) + adj < 1:       # normal wight guard
             return self.wightify()
-        result = self._resolve_xp_and_level(adj, uncapped, post_crossover)
+        result = self._resolve_xp_and_level(adj, uncapped)
         if result is None:
             return ''                               # XP within current level band — no level change
         hp_calcs, number_of_classes, current_xp_floor, current_xp_ceiling = result
@@ -613,24 +545,22 @@ class Character:
             for b in range(number_of_classes):
                 self.hp_history[number_of_classes][b] *= 2
         self.hp = self._flatten()
-        if 'Bard' in self.classes and self.dual_class is not None and 'fighter_level' in self.dual_class:
-            self.display_class = 'Bard'
-            self.display_level = generatecharacter.display_level(self.level)
-        else:
-            self.display_level = generatecharacter.display_level(self.level, self.dual_class)
+        self.display_level = generatecharacter.display_level(self.level, self.former_classes)
         if self._detect_crossover():
             self._apply_crossover()
+        elif self._detect_dormancy():
+            self._apply_dormancy()
         return message
 
-    def _resolve_xp_and_level(self, adj, uncapped, post_crossover):     # resolves xp, level and next_level
-        if self.dual_class is not None:             # Dual-classed units earn XP as if single class (full xp)
+    def _resolve_xp_and_level(self, adj, uncapped):                     # resolves xp, level and next_level
+        if self.former_classes:             # Dual-classed units earn XP as if single class (full xp)
             nxp_classes, nxp_levels = [self.classes[0]], [self.level[0]]
         else:
             nxp_classes, nxp_levels = self.classes, self.level
         current_xp_floor = max(generatecharacter.next_xp(nxp_classes, nxp_levels, self.attributes, -1))
         current_xp_ceiling = min(generatecharacter.next_xp(nxp_classes, nxp_levels, self.attributes))
         if adj < 0:                                             # if the adjustment is negative...
-            if self.dual_class is not None:
+            if self.former_classes:
                 drain_levels = [self.level[0] + adj]            # destination level shifted by -1
                 upper_thr = generatecharacter.next_xp(nxp_classes, drain_levels, self.attributes)[0]
                 drain_levels[0] -= 1                            # one further for the lower bound
@@ -647,17 +577,16 @@ class Character:
         for ch_cl in range(number_of_classes):                  # recalculates level(s) from scratch...
             self.level[ch_cl] = 0                               # ...and populates hp_calcs list
             hp_calcs.append(datalocus.call_hp(self.classes[ch_cl]))
-        if self.dual_class is not None:     # if dual-class, pass a separate list and write the result after resolution
+        if self.former_classes:     # if dual-class, pass a separate list and write the result after resolution
             xp_classes, xp_levels = [self.classes[0]], [self.level[0]]
         else:
             xp_classes, xp_levels = self.classes, self.level
         self.next_level = generatecharacter.increment_xp(xp_classes, xp_levels, self.xp, self.attributes)
         self.next_level[0] = int(self.next_level[0])            # increment_xp may return float from bonus adjustment
-        if self.dual_class is not None:
+        if self.former_classes:
             self.level[0] = xp_levels[0]                        # write resolved destination level back to self.level
-        if post_crossover:                                      # clamps original class back to frozen level
-            orig_idx = self.classes.index(self.dual_class['original'])
-            self.level[orig_idx] = self.dual_class['original_level']
+        if self.former_classes and number_of_classes > 1:       # the former class stays at its frozen level
+            self.level[1] = self.former_classes[-1].level
         if not uncapped and adj >= 0:                           # caps interactive level-ups at +1 per award_xp() call
             for ch_cl in range(number_of_classes):              # uncapped=True is only for bulk units
                 if self.level[ch_cl] > level_before[ch_cl] + 1:     # if XP jumps more than 1 level, clamp to threshold
@@ -668,42 +597,31 @@ class Character:
                     self.next_level = generatecharacter.increment_xp(
                         xp_classes, xp_levels, self.xp, self.attributes)
                     self.next_level[0] = int(self.next_level[0])
-                    if self.dual_class is not None:
+                    if self.former_classes:
                         self.level[0] = xp_levels[0]            # write resolved level back after cap re-run
-                    if post_crossover:
-                        self.level[orig_idx] = self.dual_class['original_level']
+                    if self.former_classes and number_of_classes > 1:
+                        self.level[1] = self.former_classes[-1].level
                     break                                       # only one class can trigger per award
         return hp_calcs, number_of_classes, current_xp_floor, current_xp_ceiling
 
     def _rebuild_hp_rolls(self, hp_calcs, number_of_classes, current_xp_floor, current_xp_ceiling):
         message = ''
-        is_bard = ('Bard' in self.classes
-                   and self.dual_class is not None
-                   and 'fighter_level' in self.dual_class)
         if self.xp < current_xp_floor:                          # if xp are lower than the current floor...
             for ch_cl in range(number_of_classes):              # ...trims off hp
                 self.hp_history[ch_cl] = self.hp_history[ch_cl][0:self.level[ch_cl]]
                 message = '{} lost one level!'.format(self.character_name)
         if self.xp >= current_xp_ceiling:                       # if xp are greater than the current ceiling...
             for ch_cl in range(number_of_classes):              # ...calculates additional hp
-                if is_bard and self.classes[ch_cl] == 'Bard':
-                    # Bard exception: accrual starts at 2nd level Bard (not post-crossover).
-                    # Level 1 is always 0; rolls begin at level 2 regardless of original_level.
+                if self.former_classes and ch_cl > 0:
+                    pass                                        # a former class never gains another roll
+                elif self.former_classes:
+                    # Zeros until the new class passes the one it left, then real rolls.  Bards are the exception: they
+                    # accrue from 2nd level, whatever level they were as a Thief.
+                    zero_levels = 1 if self._is_bard() else self.former_classes[-1].level
                     current_len = len(self.hp_history[ch_cl])
-                    for slot in range(current_len, self.level[ch_cl]):
-                        if slot == 0:                           # 1st level Bard: always zero
+                    for slot in range(current_len, self.level[ch_cl]):      # slot is 0-indexed; slot 0 = level 1
+                        if slot < zero_levels:
                             self.hp_history[ch_cl].append(0)
-                        else:                                   # 2nd level onwards: real rolls
-                            hitpoints.hp_compute_mid(hp_calcs[ch_cl], self.hp_history[ch_cl],
-                                                     slot + 1, len(self.hp_history[ch_cl]))
-                            hitpoints.hp_compute_top(hp_calcs[ch_cl], self.hp_history[ch_cl], slot + 1)
-                elif (self.dual_class is not None               # pre-crossover destination accumulates zeros
-                        and self.classes[ch_cl] == self.dual_class['destination']):
-                    orig_level = self.dual_class['original_level']
-                    current_len = len(self.hp_history[ch_cl])
-                    for slot in range(current_len, self.level[ch_cl]):
-                        if slot < orig_level:                   # slot is 0-indexed; slot 0 = level 1
-                            self.hp_history[ch_cl].append(0)   # pre-crossover: always zero
                         else:
                             hitpoints.hp_compute_mid(hp_calcs[ch_cl], self.hp_history[ch_cl],
                                                      slot + 1, len(self.hp_history[ch_cl]))
@@ -716,27 +634,10 @@ class Character:
         return message
 
     def _rebuild_con_bonus(self, hp_calcs, number_of_classes):      # reattaches and recalculates trailing con bonus
-        is_bard = ('Bard' in self.classes
-                   and self.dual_class is not None
-                   and 'fighter_level' in self.dual_class)
-        if is_bard:
-            # Bard stage 3: hp_history = [bard_rolls, thief_rolls, fighter_rolls, con_list]
-            # Preserve the three roll lists and recompute the con list.
-            existing_con = self.hp_history[-1]
-            bard_rolls   = self.hp_history[0]
-            thief_rolls  = self.dual_class['original_hp'][0]
-            fighter_rolls = self.dual_class['original_hp'][1]
-            self.hp_history = [bard_rolls, thief_rolls, fighter_rolls, existing_con]
-            self._recompute_bard_con()
-        elif self.dual_class is not None and self.dual_class['original'] not in self.classes:  # pre-crossover
-            frozen_rolls = self.dual_class['original_hp'][:-1]                                 # strips old con list
-            self.hp_history = [self.hp_history[0]] + frozen_rolls + [self.hp_history[-1]]
+        if self.former_classes:                                     # [active rolls, former rolls..., con list]
+            self.hp_history = [self.hp_history[0], *self._former_rolls(), self.hp_history[-1]]
             self._recompute_dual_class_con()
-        elif self.dual_class is not None:                                                      # post-crossover
-            existing_con = self.hp_history[-1]
-            self.hp_history = self.hp_history[0:number_of_classes] + [existing_con]
-            self._recompute_dual_class_con()
-        else:                                                                                  # standard path
+        else:                                                       # standard path
             self.hp_history = self.hp_history[0:number_of_classes]
             hitpoints.con_bonus(self.hp_history, hp_calcs, self.attributes['Con'])
 
@@ -763,19 +664,10 @@ class Character:
         return multiplier
 
     def class_thaco(self):                                  # returns class and level modifier for thaco
-        if self.dual_class is not None and max(self.level) > self.dual_class['original_level']:
-            # post-crossover: include frozen original class at its frozen level
-            classes = tuple(self.classes) + (self.dual_class['original'],)
-            levels  = tuple(self.level)   + (self.dual_class['original_level'],)
-        else:
-            classes = tuple(self.classes)
-            levels  = tuple(self.level)
-        # Bard stage 3: also consider Fighter at its terminal level
-        if ('Bard' in self.classes
-                and self.dual_class is not None
-                and 'fighter_level' in self.dual_class):
-            classes += ('Fighter',)
-            levels  += (self.dual_class['fighter_level'],)
+        classes, levels = tuple(self.classes), tuple(self.level)
+        if self._is_bard() or (self.former_classes and max(self.level) > self.former_classes[-1].level):
+            classes += tuple(former.charclass for former in self.former_classes)    # former classes count at their
+            levels += tuple(former.level for former in self.former_classes)         # frozen levels, once awake
         thaco = datalocus.base_thaco(classes, levels)
         return thaco                                        # (tuple['Fighter', 'Thief'], tuple[3, 4]) returns a 2
 
@@ -802,6 +694,9 @@ class Character:
         return state
 
     def __setstate__(self, state):                   # restore from pickle; event_bus left None — caller re-injects
+        if 'dual_class' in state:                    # saved before 2026-12-28
+            state = dict(state)
+            state['former_classes'] = _former_classes_from_dual_class(state.pop('dual_class'))
         self.__dict__.update(state)
 
     def calculate_alignment(self, classes=None):    # classes override: designated Bards roll as Bard

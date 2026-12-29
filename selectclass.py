@@ -533,11 +533,11 @@ def dual_class_decision(char, level=None, attributes=None) -> DualClassDecision:
 
     A designated Bard is only ever offered Bard.  One who misses the minimums gets no option at that level and is
     checked again at the next, until the window closes (owner ruling, 2026-12-28)."""
-    level = int(max(char.level)) if level is None else level
+    level = int(char.level[0]) if level is None else level      # the active class's; a former class is listed second
     attributes = char.attributes if attributes is None else attributes
     committed = char.intended_class == 'Bard'
-    if char.dual_class is not None:                             # only a Bard-track Thief can change class again
-        if (committed and 'fighter_level' not in char.dual_class and 'Thief' in char.classes
+    if char.former_classes:                                     # only a Bard-track Thief can change class again
+        if (committed and len(char.former_classes) == 1 and 'Thief' in char.classes
                 and level in THIEF_TO_BARD_ODDS and bard_eligible(attributes)):
             return DualClassDecision(bard=True, bard_odds=THIEF_TO_BARD_ODDS[level])
         return DualClassDecision()

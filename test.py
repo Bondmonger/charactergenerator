@@ -754,25 +754,25 @@ class TestDualClassCharacter(unittest.TestCase):
 
     def test_dual_class_none_by_default(self):
         c = self._make_lg_fighter()
-        self.assertIsNone(c.dual_class)
+        self.assertFalse(c.former_classes)
 
     # ---- initiate_dual_class() -------------------------------------------
 
-    def test_initiate_sets_dual_class_dict(self):
+    def test_initiate_records_the_former_class(self):
         c = self._make_lg_fighter(level=5)
         pre_xp = c.xp
         c.initiate_dual_class('Thief')
-        self.assertIsNotNone(c.dual_class)
-        self.assertEqual(c.dual_class['original'], 'Fighter')
-        self.assertEqual(c.dual_class['destination'], 'Thief')
-        self.assertIn('frozen_xp', c.dual_class)
-        self.assertEqual(c.dual_class['frozen_xp'], pre_xp)
+        self.assertTrue(c.former_classes)
+        self.assertEqual(c.former_classes[-1].charclass, 'Fighter')
+        self.assertEqual(c.classes[0], 'Thief')
+        self.assertEqual(len(c.former_classes), 1)
+        self.assertEqual(c.former_classes[-1].xp, pre_xp)
 
     def test_initiate_freezes_original_level(self):
         c = self._make_lg_fighter(level=5)
         frozen = max(c.level)
         c.initiate_dual_class('Thief')
-        self.assertEqual(c.dual_class['original_level'], frozen)
+        self.assertEqual(c.former_classes[-1].level, frozen)
 
     def test_initiate_sets_destination_class(self):
         c = self._make_lg_fighter(level=5)
@@ -876,18 +876,18 @@ class TestAutoDualClass(unittest.TestCase):
         for _ in range(600):
             c = Character(level=9, race='Human', gender='male',
                           classes=['Fighter'], auto_dual_class=True)
-            if c.dual_class is not None:
+            if c.former_classes:
                 found = True
                 break
         self.assertTrue(found,
                         "Expected at least one dual-class unit in 600 Human Fighter-9s")
 
     def test_no_dual_class_when_flag_off(self):
-        """With auto_dual_class=False (default), dual_class must always be None."""
+        """With auto_dual_class=False (default), former_classes must always be empty."""
         from character import Character
         for _ in range(20):
             c = Character(level=9, race='Human', gender='male', classes=['Fighter'])
-            self.assertIsNone(c.dual_class,
+            self.assertFalse(c.former_classes,
                               "dual_class must be None when auto_dual_class is False")
 
     def test_auto_dual_class_xp_arithmetic(self):
@@ -903,15 +903,15 @@ class TestAutoDualClass(unittest.TestCase):
         for _ in range(500):
             c = Character(level=9, race='Human', gender='male',
                           classes=['Fighter'], auto_dual_class=True)
-            if c.dual_class is not None:
+            if c.former_classes:
                 dual = c
                 break
         if dual is None:
             self.skipTest("No dual-class unit in 500 attempts — adjust dualprobs if needed")
 
-        orig     = dual.dual_class['original']
-        dest     = dual.dual_class['destination']
-        orig_lvl = dual.dual_class['original_level']
+        orig     = dual.former_classes[-1].charclass
+        dest     = dual.classes[0]
+        orig_lvl = dual.former_classes[-1].level
         dest_lvl = dual.level[0]                        # actual resolved destination level
 
         attrs_list = list(dual.attributes.values())
@@ -924,28 +924,27 @@ class TestAutoDualClass(unittest.TestCase):
             floor, ceiling = (_adj(raw, has_bonus) for raw in generatecharacter.return_xp(ch_class)[level - 1:level + 1])
             self.assertTrue(floor <= xp < ceiling, f'{ch_class} {level}: {xp} xp is outside {floor}-{ceiling}')
 
-        _assert_within_level(dual.dual_class['frozen_xp'], orig, orig_lvl, orig_bonus)
+        _assert_within_level(dual.former_classes[-1].xp, orig, orig_lvl, orig_bonus)
         _assert_within_level(dual.xp, dest, dest_lvl, dest_bonus)
 
     def test_dual_class_unit_has_valid_structure(self):
         """A dual-classed unit produced by auto_dual_class must have a valid
-        dual_class dict, two classes post-crossover or one pre-crossover,
+        former_classes record, two classes post-crossover or one pre-crossover,
         and positive HP."""
         from character import Character
         dual = None
         for _ in range(200):
             c = Character(level=9, race='Human', gender='male',
                           classes=['Fighter'], auto_dual_class=True)
-            if c.dual_class is not None:
+            if c.former_classes:
                 dual = c
                 break
         if dual is None:
             self.skipTest("No dual-class unit generated in 200 attempts — increase sample if needed")
-        self.assertIn('original', dual.dual_class)
-        self.assertIn('destination', dual.dual_class)
-        self.assertIn('original_level', dual.dual_class)
-        self.assertIn('original_hp', dual.dual_class)
-        self.assertIn('frozen_xp', dual.dual_class)
+        self.assertEqual(dual.former_classes[0].charclass, 'Fighter')
+        for former in dual.former_classes:                  # two of them if it went on to Bard
+            self.assertEqual(len(former.hp_rolls), former.level)
+            self.assertGreater(former.xp, 0)
         self.assertGreater(dual.hp, 0)
         self.assertIsInstance(dual.level, list)
 
@@ -972,16 +971,18 @@ class TestDisplayConvention(unittest.TestCase):
     def test_dual_class_pre_crossover(self):
         """Pre-crossover: destination first, original gets asterisk, pipe separator."""
         import generatecharacter
-        dc = {'destination': 'Thief', 'original': 'Fighter', 'original_level': 5}
-        self.assertEqual(generatecharacter.display_classes(['Thief'], dc), 'Thief|Fighter*')
-        self.assertEqual(generatecharacter.display_level([2], dc), '2|5')
+        from character import FormerClass
+        former = [FormerClass('Fighter', 5, 18_000, [5] * 5, 0)]
+        self.assertEqual(generatecharacter.display_classes(['Thief'], former), 'Thief|Fighter*')
+        self.assertEqual(generatecharacter.display_level([2], former), '2|5')
 
     def test_dual_class_post_crossover(self):
         """Post-crossover: destination first, no asterisk."""
         import generatecharacter
-        dc = {'destination': 'Thief', 'original': 'Fighter', 'original_level': 5}
-        self.assertEqual(generatecharacter.display_classes(['Thief', 'Fighter'], dc), 'Thief|Fighter')
-        self.assertEqual(generatecharacter.display_level([7, 5], dc), '7|5')
+        from character import FormerClass
+        former = [FormerClass('Fighter', 5, 18_000, [5] * 5, 0)]
+        self.assertEqual(generatecharacter.display_classes(['Thief', 'Fighter'], former), 'Thief|Fighter')
+        self.assertEqual(generatecharacter.display_level([7, 5], former), '7|5')
 
     def test_dual_class_display_on_character(self):
         """display_class and display_level on a real Character after
@@ -992,11 +993,11 @@ class TestDisplayConvention(unittest.TestCase):
         self.assertIn('|', c.display_level)
         self.assertIn('Fighter*', c.display_class)
 
-    def test_multiclass_unchanged_by_dual_class_param_none(self):
-        """Passing dual_class=None must behave identically to omitting it."""
+    def test_multiclass_unchanged_by_empty_former_classes(self):
+        """An empty former_classes list must behave identically to omitting it."""
         import generatecharacter
         self.assertEqual(
-            generatecharacter.display_classes(['Thief', 'Fighter'], None),
+            generatecharacter.display_classes(['Thief', 'Fighter'], []),
             'Fighter/Thief')
 
 
@@ -1052,11 +1053,11 @@ class TestPickleRoundTrip(unittest.TestCase):
         c = make_fighter(level=5)
         c.initiate_dual_class('Thief')
         restored = pickle.loads(pickle.dumps(c))
-        self.assertIsNotNone(restored.dual_class)
-        self.assertEqual(restored.dual_class['original'], 'Fighter')
-        self.assertEqual(restored.dual_class['destination'], 'Thief')
-        self.assertEqual(restored.dual_class['original_level'],
-                         c.dual_class['original_level'])
+        self.assertTrue(restored.former_classes)
+        self.assertEqual(restored.former_classes[-1].charclass, 'Fighter')
+        self.assertEqual(restored.classes[0], 'Thief')
+        self.assertEqual(restored.former_classes[-1].level,
+                         c.former_classes[-1].level)
 
 
 
@@ -1089,20 +1090,20 @@ class TestDualClassDrain(unittest.TestCase):
             attrib_list=copy.deepcopy(self._ATTRS),
         )
         c.alignment = 'Lawful Good'
-        # Force level and XP to exactly orig_level so dual_class['original_level'] is
+        # Force level and XP to exactly orig_level so the former class's level is
         # deterministic. pc_xp() is random and can resolve to orig_level-1 intermittently.
         c.level = [orig_level]
         c.xp = int(generatecharacter.return_xp('Fighter')[orig_level - 1])
         c.initiate_dual_class('Thief')
         # Manually advance to post-crossover state without going through award_xp
         # to keep the test deterministic and fast.
-        c.dual_class['destination'] = 'Thief'
+        c.classes[0] = 'Thief'
         c.classes = ['Thief', 'Fighter']
         c.level = [dest_level, orig_level]
         # Build a plausible hp_history: dest rolls, frozen orig rolls, con list
         c.hp_history = (
             [[3] * dest_level] +
-            [c.dual_class['original_hp'][0]] +
+            [c.former_classes[-1].hp_rolls] +
             [[0, 0]]
         )
         # Seed XP at destination floor — single-class, no doubling.
@@ -1139,31 +1140,31 @@ class TestDualClassDrain(unittest.TestCase):
         c = self._make_post_crossover(dest_level=1, orig_level=3)
         msg = c.drain_level()
         self.assertIn('reverts', msg.lower())
-        self.assertIsNone(c.dual_class)
+        self.assertFalse(c.former_classes)
         self.assertEqual(c.classes, ['Fighter'])
         self.assertEqual(c.level, [3])
 
     def test_revert_restores_frozen_xp(self):
         """After revert, xp equals the frozen snapshot value."""
         c = self._make_post_crossover(dest_level=1, orig_level=3)
-        frozen_xp = c.dual_class['frozen_xp']
+        frozen_xp = c.former_classes[-1].xp
         c.drain_level()
         self.assertEqual(c.xp, frozen_xp)
 
     def test_revert_restores_hp_history(self):
-        """After revert, hp_history matches the original_hp snapshot."""
+        """After revert, hp_history matches what it was before the transition."""
         c = self._make_post_crossover(dest_level=1, orig_level=3)
-        original_hp = c.dual_class['original_hp']
+        former = copy.deepcopy(c.former_classes[-1])
         c.drain_level()
-        self.assertEqual(c.hp_history, original_hp)
+        self.assertEqual(c.hp_history, [former.hp_rolls, [former.con]])
 
     def test_drain_after_revert_follows_normal_path(self):
-        """After revert the restored class drains normally (no dual_class guard)."""
+        """After revert the restored class drains normally (no dual-class guard)."""
         c = self._make_post_crossover(dest_level=1, orig_level=3)
         c.drain_level()                     # revert — now Fighter 3
         before = c.level[0]
         msg = c.drain_level()               # normal Fighter drain
-        self.assertIsNone(c.dual_class)
+        self.assertFalse(c.former_classes)
         self.assertEqual(c.level[0], before - 1)
         self.assertIn('lost one level', msg.lower())
 
@@ -1344,7 +1345,7 @@ class TestDualClassHPAndCon(unittest.TestCase):
         c.xp = 19_900; c.calculate_level(0)
         c.xp = 39_900; c.calculate_level(0)
         dest_level = c.level[0]
-        orig_level = c.dual_class['original_level']   # 2
+        orig_level = c.former_classes[-1].level   # 2
         bonus = datalocus.con_hpbonus(16)             # +2
         hpc   = datalocus.call_hp('Thief')
         cap   = hpc[6]
@@ -1400,13 +1401,13 @@ class TestDualClassHPAndCon(unittest.TestCase):
                       classes=['Thief'], attrib_list=attrs)
         c.alignment = 'Neutral Good'
         c.initiate_dual_class('Fighter')
-        c.dual_class['original_level'] = 4  # neutralise XP randomness in __init__
+        c.former_classes[-1].level = 4  # neutralise XP randomness in __init__
         # Manually set post-crossover state at Fighter 14 / Thief 4
         c.classes = ['Fighter', 'Thief']
         c.level   = [14, 4]
         c.hp_history = [
             [0, 0, 0, 0, 3, 5, 4, 6, 3, 3, 3, 3, 3, 3],  # dest: 4 zeros + 10 rolls
-            c.dual_class['original_hp'][0],                 # frozen Thief rolls
+            c.former_classes[-1].hp_rolls,                 # frozen Thief rolls
             [0, 0],                                         # placeholder
         ]
         c._recompute_dual_class_con()
@@ -1474,7 +1475,7 @@ class TestDualClassHPAndCon(unittest.TestCase):
         """modify_con must not overwrite frozen original roll list."""
         c = self._make_fighter_thief(fighter_level=3, con=12)
         c.initiate_dual_class('Thief')
-        frozen = c.dual_class['original_hp'][0][:]
+        frozen = c.former_classes[-1].hp_rolls[:]
         c.modify_attribute('Con', 3)
         self.assertEqual(c.hp_history[1], frozen,
                          "Frozen original rolls must survive modify_con")
@@ -1516,7 +1517,7 @@ class TestDualClassHPAndCon(unittest.TestCase):
         c.xp = 2_400;  c.calculate_level(0)
         c.xp = 4_900;  c.calculate_level(0)
         c.xp = 9_900;  c.calculate_level(0)
-        frozen_rolls = c.dual_class['original_hp'][0][:]
+        frozen_rolls = c.former_classes[-1].hp_rolls[:]
         # Drain one level
         c.drain_level()
         self.assertEqual(c.hp_history[1], frozen_rolls,
@@ -1625,7 +1626,7 @@ class TestBardTrack(unittest.TestCase):
         fighter_rolls = c.hp_history[1][:]      # frozen Fighter rolls
         c.classes = ['Thief', 'Fighter']
         c.level = [thief_level, fighter_level]
-        c.dual_class['original_level'] = fighter_level  # Fighter level is what's frozen
+        c.former_classes[-1].level = fighter_level  # Fighter level is what's frozen
         # Build con list: [thief_con, fighter_con] — use stored con from thief_hp
         thief_con_raw   = thief_hp[-1][0]       # con bonus for Thief at thief_level
         fighter_hpc     = hp_mod.generate_hp(['Fighter'], [fighter_level], c.attributes['Con'])
@@ -1706,33 +1707,30 @@ class TestBardTrack(unittest.TestCase):
         import generatecharacter as gc
         orig_xp = int(gc.return_xp('Fighter')[4])   # level 5 floor
         c.initiate_dual_class('Thief', starting_xp=orig_xp)
-        self.assertEqual(c.dual_class['original'], 'Fighter')
-        self.assertEqual(c.dual_class['destination'], 'Thief')
-        self.assertEqual(c.dual_class['original_level'], 5)
+        self.assertEqual(c.former_classes[-1].charclass, 'Fighter')
+        self.assertEqual(c.classes[0], 'Thief')
+        self.assertEqual(c.former_classes[-1].level, 5)
 
     def test_bard_track_fighter_level_preserved_in_thief_stage(self):
-        """After Fighter→Thief, the Fighter level is in dual_class['original_level']."""
+        """After Fighter→Thief, the Fighter level is in former_classes."""
         c = self._make_bard_fighter(level=6)
         import generatecharacter as gc
         orig_xp = int(gc.return_xp('Fighter')[5])
         c.initiate_dual_class('Thief', starting_xp=orig_xp)
-        self.assertEqual(c.dual_class['original_level'], 6)
+        self.assertEqual(c.former_classes[-1].level, 6)
 
     # ---- Thief→Bard second transition ---------------------------------------
 
     def test_thief_to_bard_transition_structure(self):
-        """After the second transition, dual_class must contain 'fighter_level'
-        and 'original' must be 'Thief'."""
+        """After the second transition, former_classes holds Fighter, then Thief."""
         c = self._make_bard_thief(fighter_level=5, thief_level=5)
-        fighter_lvl = c.dual_class['original_level']   # Fighter level frozen in stage 1
+        fighter_lvl = c.former_classes[-1].level   # Fighter level frozen in stage 1
         import generatecharacter as gc
         thief_xp = int(gc.return_xp('Thief')[4])      # Thief level 5 floor
         c.initiate_dual_class('Bard', starting_xp=thief_xp)
-        self.assertEqual(c.dual_class['original'], 'Thief')
-        self.assertEqual(c.dual_class['destination'], 'Bard')
-        self.assertIn('fighter_level', c.dual_class,
-                      "dual_class must carry fighter_level for stage 3")
-        self.assertEqual(c.dual_class['fighter_level'], fighter_lvl)
+        self.assertEqual(c.former_classes[-1].charclass, 'Thief')
+        self.assertEqual(c.classes[0], 'Bard')
+        self.assertEqual([(f.charclass, f.level) for f in c.former_classes], [('Fighter', fighter_lvl), ('Thief', 5)])
 
     def test_thief_to_bard_classes_becomes_bard(self):
         """After second transition, self.classes == ['Bard']."""
@@ -1784,7 +1782,7 @@ class TestBardTrack(unittest.TestCase):
         """Bard con slot must be 0 while Bard level <= original_level (frozen Thief).
 
         Bypasses XP resolution to avoid off-by-one ambiguity at the level floor.
-        Sets bard level directly and calls _recompute_bard_con() to isolate the rule.
+        Sets bard level directly and calls _recompute_dual_class_con() to isolate the rule.
         """
         c = self._make_bard_thief(fighter_level=5, thief_level=7)
         import generatecharacter as gc
@@ -1792,7 +1790,7 @@ class TestBardTrack(unittest.TestCase):
         c.initiate_dual_class('Bard', starting_xp=thief_xp)
         # Force Bard to exactly original_level (7) — not exceeding
         c.level = [7]
-        c._recompute_bard_con()
+        c._recompute_dual_class_con()
         self.assertEqual(c.hp_history[-1][0], 0,
                          "Bard con must be 0 while Bard level <= frozen Thief level")
 
@@ -1824,7 +1822,7 @@ class TestBardTrack(unittest.TestCase):
         # Expected: best of Bard 1, Thief 5, Fighter 7
         expected = datalocus.base_thaco(
             ('Bard', 'Thief', 'Fighter'),
-            (1, c.dual_class['original_level'], c.dual_class['fighter_level'])
+            (1, c.former_classes[-1].level, c.former_classes[0].level)
         )
         self.assertEqual(c.class_thaco(), expected)
 
@@ -2201,9 +2199,9 @@ class TestBardInterceptInDomain(unittest.TestCase):
         ch = make_bard_capable_fighter(level=5)
         ch.initiate_dual_class('Bard')
         self.assertEqual(ch.intended_class, 'Bard')
-        self.assertIsNotNone(ch.dual_class)
-        self.assertEqual(ch.dual_class['original'], 'Fighter')
-        self.assertEqual(ch.dual_class['destination'], 'Thief')
+        self.assertTrue(ch.former_classes)
+        self.assertEqual(ch.former_classes[-1].charclass, 'Fighter')
+        self.assertEqual(ch.classes[0], 'Thief')
         self.assertEqual(ch.classes, ['Thief'])
 
     def test_bard_from_stage_two_is_real_bard_transition(self):
@@ -2221,9 +2219,9 @@ class TestBardInterceptInDomain(unittest.TestCase):
         self.assertGreaterEqual(int(max(ch.level)), 5)
         gameservices.choose_dual_class(ch, 'Bard')          # stage 2->3
         self.assertEqual(ch.classes, ['Bard'])
-        self.assertEqual(ch.dual_class['original'], 'Thief')
-        self.assertEqual(ch.dual_class['destination'], 'Bard')
-        self.assertIn('fighter_level', ch.dual_class)
+        self.assertEqual(ch.former_classes[-1].charclass, 'Thief')
+        self.assertEqual(ch.classes[0], 'Bard')
+        self.assertEqual([former.charclass for former in ch.former_classes], ['Fighter', 'Thief'])
 
 
 class TestInteractiveDualClassOptions(unittest.TestCase):
@@ -2348,7 +2346,7 @@ class TestAutoPromotion(unittest.TestCase):
                 ch, self._level_up(ch), config=self.config)
         self.assertTrue(message)
         self.assertIsNone(promoted)
-        self.assertIsNone(ch.dual_class)
+        self.assertFalse(ch.former_classes)
         self.assertEqual(ch.classes, ['Fighter'])
 
     def test_manual_choice_ignores_toggle(self):
@@ -2356,7 +2354,7 @@ class TestAutoPromotion(unittest.TestCase):
         ch = make_bard_capable_fighter(level=5)
         self.config.dual_class_enabled = False              # toggle off...
         gameservices.choose_dual_class(ch, 'Bard')          # ...manual still works
-        self.assertIsNotNone(ch.dual_class)
+        self.assertTrue(ch.former_classes)
 
 
 class TestServiceGeneration(unittest.TestCase):
@@ -2388,7 +2386,7 @@ class TestServiceGeneration(unittest.TestCase):
                                              attribs=attribs)
         self.assertEqual(ch.race, 'Hill Dwarf')
         self.assertEqual(ch.classes, ['Fighter', 'Thief'])
-        self.assertIsNone(ch.dual_class)
+        self.assertFalse(ch.former_classes)
 
     def test_generate_bulk_honors_toggle_enabled(self):
         """Human level-9 Fighters with the toggle on must include some
@@ -2401,7 +2399,7 @@ class TestServiceGeneration(unittest.TestCase):
         self.config.dual_class_enabled = True
         units = gameservices.generate_bulk(self.config)
         self.assertEqual(len(units), 400)
-        self.assertTrue(any(u.dual_class is not None for u in units))
+        self.assertTrue(any(u.former_classes for u in units))
 
     def test_generate_bulk_honors_toggle_disabled(self):
         import gameservices
@@ -2411,7 +2409,7 @@ class TestServiceGeneration(unittest.TestCase):
         self.config.samplesize = 15
         self.config.dual_class_enabled = False
         units = gameservices.generate_bulk(self.config)
-        self.assertTrue(all(u.dual_class is None for u in units))
+        self.assertTrue(all(not u.former_classes for u in units))
 
     def test_generate_bulk_respects_race_filter(self):
         import gameservices
@@ -2518,21 +2516,125 @@ class TestBardDrain(unittest.TestCase):
             ch.drain_level()
         msg = ch.drain_level()                              # T1 -> revert to Fighter 5
         self.assertIn('reverts to fighter', msg.lower())
-        self.assertIsNone(ch.dual_class)
+        self.assertFalse(ch.former_classes)
         self.assertEqual(ch.classes, ['Fighter'])
         self.assertEqual(ch.level, [5])
         self.assertEqual(ch.xp, fighter_xp)
         self.assertGreater(ch.next_level[0], ch.xp)
 
-    def test_legacy_bard_without_fighter_frozen_xp_falls_back_to_floor(self):
-        """Bards saved before 'fighter_frozen_xp' existed revert with the
-        Fighter level's XP floor rather than the Thief XP."""
-        import generatecharacter as gc
-        ch, _, _ = self._bard_via_manual_path()
-        del ch.dual_class['fighter_frozen_xp']
+
+class TestActiveClassOnly(unittest.TestCase):
+    """Once the former class is awake it's listed beside the active one, but xp and level still mean the active one."""
+
+    def test_attribute_change_keeps_the_next_level_threshold(self):     # it used to be priced as a multiclass
+        ch = make_bard_capable_fighter(level=5)
+        ch.initiate_dual_class('Bard')
+        while ch.level[0] < 6:
+            ch.award_xp(250)
+        self.assertEqual(ch.classes, ['Thief', 'Fighter'])
+        ch.attributes['Dex'] = 14                                       # no 10% bonus either side of the change
+        ch.calculate_level(), ch._refresh_next_level()
+        before = list(ch.next_level)
+        ch.modify_attribute('Int', 1)
+        self.assertEqual(ch.next_level, before)
+        self.assertEqual(ch.next_level[1], 'Thief')
+
+    def test_bard_records_the_thief_level(self):                        # not the Fighter level listed beside it
+        ch = make_bard_capable_fighter(level=7)
+        ch.initiate_dual_class('Bard')
+        while ch.level[0] < 5:
+            ch.award_xp(250)
+        ch.initiate_dual_class('Bard')
+        ch.drain_level()                                                # back to Thief 5|Fighter 7
+        ch.initiate_dual_class('Bard')
+        self.assertEqual([(f.charclass, f.level) for f in ch.former_classes], [('Fighter', 7), ('Thief', 5)])
+
+
+class TestDormancy(unittest.TestCase):
+    """A former class is awake only while the new class is above its level (owner ruling, 2026-12-29)."""
+
+    @staticmethod
+    def _climb(ch, level):
+        while ch.level[0] < level:
+            ch.award_xp(max(1, int(ch.next_level[0]) - ch.xp))
+
+    def _thief(self, fighter_level, thief_level):
+        ch = make_bard_capable_fighter(level=fighter_level)
+        ch.age[0], ch.age[1] = 25, 'mature'                 # so no birthday changes its scores along the way
+        ch.initiate_dual_class('Bard')
+        self._climb(ch, thief_level)
+        return ch
+
+    def test_drain_to_the_former_level_puts_it_to_sleep(self):
+        ch = self._thief(5, 5)
+        dormant = (ch.classes[:], ch.level[:], ch.display_class, ch.hp, ch.calculate_thaco())
+        self._climb(ch, 6)
+        self.assertEqual((ch.classes, ch.display_class), (['Thief', 'Fighter'], 'Thief|Fighter'))
+        awake_thaco = ch.calculate_thaco()
         ch.drain_level()
-        self.assertEqual(ch.dual_class['frozen_xp'],
-                         int(gc.return_xp('Fighter')[4]))
+        self.assertEqual((ch.classes, ch.level, ch.display_class, ch.hp, ch.calculate_thaco()), dormant)
+        self.assertEqual(ch.display_class, 'Thief|Fighter*')
+        self.assertLess(awake_thaco, dormant[-1])
+        self._climb(ch, 6)                                  # and it wakes up again
+        self.assertEqual((ch.classes, ch.level, ch.calculate_thaco()), (['Thief', 'Fighter'], [6, 5], awake_thaco))
+
+    def test_drain_that_stays_above_the_former_level_changes_nothing(self):
+        ch = self._thief(5, 7)
+        ch.drain_level()
+        self.assertEqual((ch.classes, ch.level, ch.display_class), (['Thief', 'Fighter'], [6, 5], 'Thief|Fighter'))
+
+    def test_drained_bard_gets_back_what_it_had(self):
+        for fighter_level, thief_level, shown in ((7, 5, 'Thief|Fighter*'), (5, 5, 'Thief|Fighter*'), (5, 6, 'Thief|Fighter')):
+            with self.subTest(fighter=fighter_level, thief=thief_level):
+                ch = self._thief(fighter_level, thief_level)
+                before = (ch.classes[:], ch.level[:], ch.display_class, ch.display_level, ch.hp, ch.calculate_thaco())
+                ch.initiate_dual_class('Bard')
+                message = ch.drain_level()
+                self.assertEqual((ch.classes, ch.level, ch.display_class, ch.display_level, ch.hp, ch.calculate_thaco()), before)
+                self.assertEqual(ch.display_class, shown)
+                self.assertIn(f'Thief {thief_level}|Fighter {fighter_level}', message)
+
+
+class TestOldSaves(unittest.TestCase):
+    """Characters saved before 2026-12-28 carried a dual_class dict in place of former_classes."""
+
+    @staticmethod
+    def _reload(ch, dual_class):                            # through __setstate__, as unpickling an old save does
+        from character import Character
+        state = copy.deepcopy(ch.__getstate__())
+        del state['former_classes']
+        state['dual_class'] = dual_class
+        restored = Character.__new__(Character)
+        restored.__setstate__(state)
+        return restored
+
+    def test_single_class(self):
+        restored = self._reload(make_fighter(level=3), None)
+        self.assertEqual(restored.former_classes, [])
+        self.assertFalse(hasattr(restored, 'dual_class'))
+
+    def test_dual_class(self):
+        ch = make_fighter(level=5)
+        ch.initiate_dual_class('Thief')
+        former = ch.former_classes[0]
+        restored = self._reload(ch, {'original': 'Fighter', 'destination': 'Thief', 'original_level': former.level,
+                                     'original_hp': [former.hp_rolls[:], [former.con]], 'frozen_xp': former.xp})
+        self.assertEqual(restored.former_classes, ch.former_classes)
+
+    def test_bard(self):
+        import generatecharacter as gc
+        ch = make_bard_capable_fighter(level=5)
+        ch.initiate_dual_class('Bard')
+        while ch.level[0] < 6:
+            ch.award_xp(250)
+        ch.initiate_dual_class('Bard')
+        fighter, thief = ch.former_classes
+        old = {'original': 'Thief', 'destination': 'Bard', 'original_level': thief.level, 'fighter_level': fighter.level,
+               'original_hp': [thief.hp_rolls[:], fighter.hp_rolls[:], [thief.con, fighter.con]], 'intended_class': 'Bard',
+               'frozen_xp': thief.xp, 'fighter_frozen_xp': fighter.xp}
+        self.assertEqual(self._reload(ch, old).former_classes, ch.former_classes)
+        del old['fighter_frozen_xp']                        # older still: falls back to the level's minimum
+        self.assertEqual(self._reload(ch, old).former_classes[0].xp, int(gc.return_xp('Fighter')[fighter.level - 1]))
 
 
 class TestDualClassXP(unittest.TestCase):
@@ -2552,8 +2654,8 @@ class TestDualClassXP(unittest.TestCase):
                 random.seed(seed)
                 ch = Character(level=random.choice([6, 8, 10, 12]), race='Human', auto_dual_class=True,
                                classes=random.choice([['Fighter'], ['Thief'], ['Cleric'], ['Bard']]))
-                if ch.dual_class is not None:
-                    (cls.bards if 'fighter_level' in ch.dual_class else cls.duals).append(ch)
+                if ch.former_classes:
+                    (cls.bards if len(ch.former_classes) == 2 else cls.duals).append(ch)
         finally:
             random.setstate(state)
 
@@ -2582,14 +2684,14 @@ class TestDualClassXP(unittest.TestCase):
 
     def test_generated_dual_class_freezes_original_1_to_10_percent_into_level(self):
         for ch in self.duals:
-            d = ch.dual_class
-            self._assert_overhang(ch, d['original'], d['original_level'], d['frozen_xp'])
+            former = ch.former_classes[-1]
+            self._assert_overhang(ch, former.charclass, former.level, former.xp)
 
     def test_generated_bard_freezes_thief_and_fighter_legs(self):
         for ch in self.bards:
-            d = ch.dual_class
-            self._assert_overhang(ch, 'Thief', d['original_level'], d['frozen_xp'])
-            self._assert_overhang(ch, 'Fighter', d['fighter_level'], d['fighter_frozen_xp'])
+            self.assertEqual([former.charclass for former in ch.former_classes], ['Fighter', 'Thief'])
+            for former in ch.former_classes:
+                self._assert_overhang(ch, former.charclass, former.level, former.xp)
 
     def test_generated_xp_belongs_to_the_active_class_only(self):
         for ch in self.duals + self.bards:
@@ -2608,11 +2710,10 @@ class TestDualClassXP(unittest.TestCase):
                     with mock.patch('generatecharacter.pc_xp', return_value=budget):
                         ch = Character(level=9, race='Human', auto_dual_class=True,
                                        classes=[('Fighter', 'Thief', 'Cleric', 'Bard')[seed % 4]])
-                    d = ch.dual_class
-                    if d is None:
+                    if not ch.former_classes:
                         continue
-                    duals, bards = duals + 1, bards + ('fighter_level' in d)
-                    self.assertEqual(d['frozen_xp'] + d.get('fighter_frozen_xp', 0) + ch.xp, budget)
+                    duals, bards = duals + 1, bards + (len(ch.former_classes) == 2)
+                    self.assertEqual(sum(former.xp for former in ch.former_classes) + ch.xp, budget)
                 self.assertGreater(duals, 0)
                 if budget >= 110_000:
                     self.assertGreater(bards, 0)
@@ -2628,28 +2729,28 @@ class TestDualClassXP(unittest.TestCase):
         with mock.patch.object(selectclass, 'dual_class_options', return_value=['Cleric']), \
                 mock.patch.object(selectclass, 'dual_class_transition_prob', side_effect=lambda _, lvl: float(lvl == 4)):
             ch._apply_auto_dual_class(8, 110_000)
-        self.assertEqual((ch.dual_class['original'], ch.dual_class['original_level']), ('Fighter', 4))
-        self._assert_overhang(ch, 'Fighter', 4, ch.dual_class['frozen_xp'])
-        self.assertEqual(ch.xp, 110_000 - ch.dual_class['frozen_xp'])
+        self.assertEqual((ch.former_classes[-1].charclass, ch.former_classes[-1].level), ('Fighter', 4))
+        self._assert_overhang(ch, 'Fighter', 4, ch.former_classes[-1].xp)
+        self.assertEqual(ch.xp, 110_000 - ch.former_classes[-1].xp)
         level = [0]
         gc.increment_xp(['Cleric'], level, ch.xp, ch.attributes)
         self.assertEqual(ch.level[0], level[0])
 
     def test_generated_dual_class_drains_back_to_original_with_frozen_xp(self):
         ch = copy.deepcopy(self.duals[0])
-        original, level, frozen = (ch.dual_class[k] for k in ('original', 'original_level', 'frozen_xp'))
+        former = ch.former_classes[0]
         for _ in range(30):
             ch.drain_level()
-            if ch.dual_class is None:
+            if not ch.former_classes:
                 break
-        self.assertEqual((ch.classes, ch.level, ch.xp), ([original], [level], frozen))
+        self.assertEqual((ch.classes, ch.level, ch.xp), ([former.charclass], [former.level], former.xp))
 
     def test_interactive_transitions_start_at_zero_xp(self):
         import gameservices
         ch = make_bard_capable_fighter(level=5)
         fighter_xp = ch.xp
         gameservices.choose_dual_class(ch, 'Bard')          # Fighter -> Thief
-        self.assertEqual((ch.xp, ch.level, ch.dual_class['frozen_xp']), (0, [1], fighter_xp))
+        self.assertEqual((ch.xp, ch.level, ch.former_classes[-1].xp), (0, [1], fighter_xp))
 
     def test_fighter_5_to_magic_user_and_back(self):
         """Owner's example: Fighter 5 + 4,000 xp -> Magic User; one drain restores
@@ -2708,10 +2809,10 @@ class TestRevertHP(unittest.TestCase):
 
     @staticmethod
     def _drain_until_revert(ch):
-        stage = ch.dual_class
+        stage = len(ch.former_classes)
         for _ in range(40):
             ch.drain_level()
-            if ch.dual_class is not stage:
+            if len(ch.former_classes) != stage:
                 return
         raise AssertionError('character never reverted')
 
@@ -2887,7 +2988,7 @@ class TestBardPathB(unittest.TestCase):
     def test_interactive_bard_guaranteed_at_fighter_7(self):
         ch = make_bard_capable_fighter(level=4)
         self.assertEqual(self._climb(ch, _NeverRandom, target=8), 'Bard')
-        self.assertEqual(ch.dual_class['original_level'], 7)
+        self.assertEqual(ch.former_classes[-1].level, 7)
         self.assertEqual(ch.intended_class, 'Bard')
         self.assertEqual(ch.classes, ['Thief'])
 
@@ -2919,7 +3020,7 @@ class TestBardPathB(unittest.TestCase):
                 ch = Character(level=9, race='Human', gender='male', classes=['Fighter'],
                                attrib_list=[dict(attrs), {k: 0 for k in attrs}], auto_dual_class=True)
                 self.assertEqual(ch.intended_class, 'Bard')
-                self.assertIsNotNone(ch.dual_class)                 # Thief|Fighter or Bard
+                self.assertTrue(ch.former_classes)                 # Thief|Fighter or Bard
 
 
 class TestDualClassDecision(unittest.TestCase):
@@ -2988,8 +3089,7 @@ class TestDualClassDecision(unittest.TestCase):
                 ch = make_bard_capable_fighter()
                 ch.intended_class, ch.age[0] = 'Bard', 30       # old enough to have been mature throughout
                 Character._apply_auto_dual_class(ch, 9, 200_000)
-                fighter_level = ch.dual_class.get('fighter_level', ch.dual_class['original_level'])
-                self.assertIn(fighter_level, (6, 7))
+                self.assertIn(ch.former_classes[0].level, (6, 7))
 
 
 class TestAgeingByCareerXP(unittest.TestCase):
@@ -3042,7 +3142,7 @@ class TestAgeingByCareerXP(unittest.TestCase):
             ch = Character(level=12, race='Human', classes=['Fighter'], auto_dual_class=True)
             if ch.classes != ['0-level']:
                 self.assertIn(ch.age[0], range(27, 31))     # 15 + d4, plus 11 years, whatever its career
-                dual += ch.dual_class is not None
+                dual += bool(ch.former_classes)
         self.assertGreater(dual, 10)
 
     def test_play_ages_by_total_xp_across_a_class_change(self):
@@ -3058,7 +3158,7 @@ class TestAgeingByCareerXP(unittest.TestCase):
         while max(ch.level) < 5:
             ch.award_xp(250)
         self.assertEqual(ch.classes, ['Bard'])
-        self.assertGreater(ch.career_xp(), ch.xp + ch.dual_class['frozen_xp'])      # all three classes count
+        self.assertGreater(ch.career_xp(), ch.xp + ch.former_classes[-1].xp)      # all three classes count
         self.assertEqual(ch.age[0] - start, gc.ageing_marks_passed(ch.career_xp()) - gc.ageing_marks_passed(first))
 
     def test_multiclass_ages_by_its_one_total(self):
@@ -3531,9 +3631,9 @@ class TestWebApp(unittest.TestCase):
         with mock.patch.object(character.Character, 'interactive_dual_class_options', return_value=['Thief', 'Cleric']):
             self.assertEqual(self.client.get('/api/state').json()['dual_class_options'], ['Thief', 'Cleric'])
             self.send('dual-class', expect=409, destination='Monk')
-            self.assertIsNone(char.dual_class)
+            self.assertFalse(char.former_classes)
             state = self.send('dual-class', destination='Thief')
-        self.assertEqual(char.dual_class['original'], 'Fighter')
+        self.assertEqual(char.former_classes[-1].charclass, 'Fighter')
         self.assertIn('transitions to Thief', state['message'])
 
     # -------------------------------------------------------- party commands
@@ -3676,7 +3776,7 @@ class TestWebApp(unittest.TestCase):
             fh.write(b'not a save')
         old = Party()                                   # a character from before a newer field existed
         old.add_member(make_fighter(level=2))
-        del old.get_member(0).dual_class
+        del old.get_member(0).former_classes
         gameservices.save_party(old, 'Slot 2', location=self.webapp.SAVE_FOLDER)
         for slot in (1, 2):
             self.send('load-party', expect=409, slot=slot)
