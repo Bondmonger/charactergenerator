@@ -3381,7 +3381,7 @@ def _load_desktop():
 
 
 class TestBulkAnalysis(unittest.TestCase):
-    """The web version's Bulk Maker must report what the desktop's Bulk Test does for the same characters."""
+    """The statistics behind the desktop's Bulk Test and the web version's Bulk Maker, and the desktop's screen."""
 
     @classmethod
     def setUpClass(cls):
@@ -3398,7 +3398,6 @@ class TestBulkAnalysis(unittest.TestCase):
         cls.units = units + [wight]
         desktop = cls.desktop_module.CharacterInterface.__new__(cls.desktop_module.CharacterInterface)
         desktop.config = generationconfig.GenerationConfig()
-        desktop.config.set_samplesize(len(cls.units))
         desktop.selection_frame = _FakeWidget()
         desktop.selection_body = _FakeWidget()
         desktop.zoom_frame = _FakeWidget()
@@ -3424,54 +3423,99 @@ class TestBulkAnalysis(unittest.TestCase):
         ends = [[(end['share'], end['label'])] if end else [] for end in (page['above'], page['below'])]
         return ends[0] + [(line['share'], line['value']) for line in page['lines']] + ends[1]
 
-    def assertSamePage(self, key, page):
-        expected = []
-        for share, value in self.desktop_page():
-            if key == 'level' and ' THAN ' in value:    # the desktop shows 3.3333333333333335 here
-                words, number = value.rsplit(' ', 1)
-                value = f'{words} {self.desktop.vulfrac(float(number))}'
-            expected.append((share, value.strip() or '-'))      # a wight's class is blank on the desktop
-        self.assertEqual(self.web_page(page), expected, key)
+    def test_known_sample(self):                        # worked out by hand
+        import types
+        def unit(level, hp, strength, charclass, psionic=0):
+            return types.SimpleNamespace(
+                level=level, hp=hp, age=[20, 'mature', '', {}, 80], size=[70, 180], psionic_strength=psionic, race='Human',
+                display_class=charclass, gender='female', alignment='Neutral', calculate_ac=lambda: -1,
+                calculate_thaco=lambda: -2, class_movement=lambda: 12, attributes={'Str': strength})
+        sample = self.bulkanalysis.BulkSample([
+            unit([3, 3, 4], 100, 9, 'Fighter'), unit([5], 101, 18, 'Thief', psionic=150),
+            unit([5], 7, 9, 'Fighter'), unit([1], 4, 12, 'Fighter')])
+        rows = {row['key']: row['statistics'] for row in sample.rows() if row}
+        self.assertEqual(rows['hp'], ['53.000', '53.50', '4', '101'])
+        self.assertEqual(rows['Str'], ['12.000', '10.50', '9', '18'])
+        self.assertEqual(rows['level'], ['3.583', '4.17', '1', '5'])
+        self.assertEqual(rows['ac'], ['9.000', '9', '9', '9'])
+        self.assertEqual(rows['thac0'], ['18.000', '18', '18', '18'])
+        self.assertEqual(rows['movement'], ['12.000"', '12"', '12"', '12"'])
+        self.assertEqual(rows['psionics'], ['150.000', '150', '150', '150'])    # psionic units only
+        self.assertEqual(rows['Int'], [None] * 4)
+        self.assertIsNone(rows['class'])
+        for key, expected in {
+            'level': [('25.0%', '1'), ('25.0%', '3⅓'), ('50.0%', '5')], 'class': [('75.0%', 'Fighter'), ('25.0%', 'Thief')],
+            'psionics': [('75.0%', 'non-psionic'), ('25.0%', 'psionic')], 'Int': [('100.0%', '-')],
+        }.items():
+            self.assertEqual(self.web_page(sample.breakdown(key)), expected)
 
-    def test_labels_and_statistics_match_the_desktop(self):
-        import re
-        rows, buttons = self.sample.rows(), self.desktop_buttons()
+    # ------------------------------------------------- the desktop's screen
+
+    def test_desktop_shows_the_report(self):
+        rows, buttons = self.desktop.bulk_sample.rows(), self.desktop_buttons()
         self.assertEqual({i: row['label'] for i, row in enumerate(rows) if row},
                          {i: button.options['text'] for i, button in buttons.items()})
         for column in range(4):
-            shown = self.desktop.dub_frame.texts(column)
-            for i, row in enumerate(rows):
-                text = (row and row['statistics'] or [''] * 4)[column] or ''
-                if text != shown[i]:                    # the desktop's clean-up turns 100.50 into .50
-                    text = re.sub('.00', '', text)
-                self.assertEqual(text, shown[i], (row, column))
+            self.assertEqual(self.desktop.dub_frame.texts(column),
+                             {i: (row and row['statistics'] or [''] * 4)[column] or '' for i, row in enumerate(rows)})
+        self.assertEqual(self.desktop.bulk_sample.size, len(self.units))
 
-    def test_every_breakdown_opens_as_on_the_desktop(self):
-        for i, row in enumerate(self.sample.rows()):
-            if row:
-                self.desktop_buttons()[i].options['command']()
-                self.assertSamePage(row['key'], self.sample.breakdown(row['key']))
-
-    def test_every_page_matches_the_desktop(self):
+    def test_desktop_shows_every_page(self):            # clicks each row, then its first and last lines to the end
         turned = 0
-        for i, row in enumerate(self.sample.rows()):
+        for i, row in enumerate(self.desktop.bulk_sample.rows()):
             if row is None:
                 continue
-            command = self.desktop_buttons()[i].options['command']
-            recorded = {}
-            with mock.patch.object(self.desktop, 'bulk_buttons', create=True,
-                                   side_effect=lambda *args: recorded.update(args=args)):
-                command()
-            elements, label, by_share = recorded['args']
-            count = len(set(elements))
-            for start in range(1, max(count - 21, 1) + 1):
-                bounds = self.bulkanalysis.page_bounds(start, count)
-                if bounds == (1, count):
-                    continue                            # it all fits on the opening page
-                self.desktop.bulk_buttons(elements, label, by_share, list(bounds))
-                self.assertSamePage(row['key'], self.sample.breakdown(row['key'], start))
-                turned += 1
-        self.assertGreater(turned, 20)
+            for direction, line in (('above', 0), ('below', 21)):
+                self.desktop_buttons()[i].options['command']()
+                page = self.desktop.bulk_sample.breakdown(row['key'])
+                self.assertEqual(self.desktop.method_label.options['text'], row['label'])
+                self.assertEqual(self.desktop_page(), self.web_page(page))
+                while page[direction]:
+                    page = self.desktop.bulk_sample.breakdown(row['key'], page[direction]['start'])
+                    next(child for child in self.desktop.frameright.children
+                         if child.row == line and 'command' in child.options).options['command']()
+                    self.assertEqual(self.desktop_page(), self.web_page(page))
+                    turned += 1
+        self.assertGreater(turned, 5)
+
+    def test_desktop_sheet_shows_every_kind_of_unit(self):
+        from character import Character
+        wight = Character(4)
+        wight.wightify()
+        for unit, top, line in ((Character(1, race='Human', classes=['0-level']), '0 Human 0-level', '\n    - xp to next level\n'),
+                                (wight, 'Wight', '\n    0 xp to next level (Wight)\n'),
+                                (make_fighter(level=3), '3 Human Fighter', ' xp to next level (Fighter)\n')):
+            interface = self.desktop_module.CharacterInterface
+            desktop = interface.__new__(interface)
+            desktop.selected_character = unit
+            desktop.chtop_label, desktop.chright_label, desktop.chleft_label = {}, {}, mock.MagicMock()
+            desktop.update_character_frame()
+            self.assertEqual(desktop.chtop_label['text'].split('\n')[1].strip(), top)
+            self.assertIn(line, desktop.chright_label['text'])
+
+    def test_desktop_dropdowns_follow_the_blend(self):
+        import generationconfig
+        import selectclass
+        self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+        interface = self.desktop_module.CharacterInterface
+        desktop = interface.__new__(interface)
+        desktop.config = generationconfig.GenerationConfig()
+        desktop.selection_frame, desktop.selection_body = _FakeWidget(), _FakeWidget()
+        desktop.dual_class_var = mock.MagicMock()
+        desktop.create_main_menu_button = lambda location: None
+        for blend, race, charclass, kept in (
+                ('100%', 'High Elf', 'ANY', ('ANY', 'ANY')), ('0%', 'ANY', 'Samurai', ('ANY', 'ANY')),
+                ('100%', 'Human', 'Samurai', ('Human', 'Samurai')), ('50%', 'High Elf', 'Fighter', ('High Elf', 'Fighter'))):
+            with self.subTest(blend=blend, race=race, charclass=charclass):
+                desktop.set_oa_blend('2.5% (default)')
+                desktop.bulkraceset(race)
+                desktop.bulkclassset(charclass)
+                with mock.patch.object(self.desktop_module.tk, 'OptionMenu') as menu:
+                    desktop.bulkoaset(blend)
+                self.assertEqual((desktop.config.bulk_race, desktop.config.bulk_charclass), kept)
+                offered = [list(call.args[2:]) for call in menu.call_args_list]
+                races, classes = self.bulkanalysis.filter_choices(*kept, desktop.config.oa_frequency)
+                self.assertEqual(offered[1:3], [races, classes])
 
     def test_paging_shows_every_line_once_or_more(self):
         for key in self.bulkanalysis.ROW_KEYS:
@@ -3497,7 +3541,6 @@ class TestBulkAnalysis(unittest.TestCase):
         values = {1: '1', 0: '0', 10: '10', 10 / 3: '3⅓', 3.5: '3½', 11 / 3: '3⅔', 0.5: '½'}
         for value, text in values.items():
             self.assertEqual(self.bulkanalysis.level_text(value), text)
-            self.assertEqual(self.desktop.vulfrac(value), text)
 
     def test_median_keeps_its_hundreds(self):
         self.assertEqual(self.bulkanalysis.statistics([100, 101]), ['100.500', '100.50', '100', '101'])

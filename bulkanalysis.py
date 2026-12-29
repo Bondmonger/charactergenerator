@@ -1,16 +1,10 @@
 """Bulk Test statistics: what a sample of generated characters looks like.
 
-The headless counterpart of bulk_outcome(), bulk_buttons() and their helpers in characterinterface.py.
-test.py (TestBulkAnalysis) checks the results against those functions.  No tkinter, no web code.
+Both programs use this: the desktop's Bulk Test (characterinterface.py) and the web version's Bulk Maker (webapp.py).
+Each only decides how to draw it.  No tkinter, no web code.
 
 A BulkSample keeps counts and statistics, not the characters themselves.  Every unit generated is counted,
 0-level units and wights included (owner ruling: anomalies to display, never errors).
-
-Three deliberate differences from the desktop, each a fault there:
-  * Medians such as 100.5 print in full; the desktop's '.00' clean-up drops the leading 100.
-  * FEWER THAN / GREATER THAN lines show average levels as fractions, like the lines between them.
-  * Paging down a long list that opens at its top (class breakout) goes to the next page; the desktop
-    can skip some lines.
 """
 
 from collections import Counter
@@ -95,6 +89,19 @@ def filter_choices(race=ANY, charclass=ANY, oa_frequency=1.0):
     def allowed(names):
         return [ANY] + [name for name in names if allowed_by_blend(name, oa_frequency)]
     return allowed(eligible(charclass).eligible_races), allowed(eligible(race).eligible_classes)
+
+
+def reset_switched_off(config):
+    """Set the bulk race and class back to ANY if the OA blend switches them off, so the sample can be generated.
+    Returns what was dropped, such as [('race', 'High Elf')]."""
+    dropped = []
+    if not allowed_by_blend(config.bulk_race, config.oa_frequency):
+        dropped.append(('race', config.bulk_race))
+        config.set_bulk_race(ANY)
+    if not allowed_by_blend(config.bulk_charclass, config.oa_frequency):
+        dropped.append(('class', config.bulk_charclass))
+        config.set_bulk_charclass(ANY)
+    return dropped
 
 
 # ===========================================================================
@@ -185,7 +192,7 @@ class BulkSample:
     def breakdown(self, key, start=None):
         """The right side: up to 22 lines of one row's values and their shares, from line `start`.
 
-        With no start it opens where the desktop does: at the top if sorted by share, otherwise in the middle.
+        With no start it opens at the top if sorted by share, otherwise in the middle.
         'above' and 'below' are the OTHER or FEWER / GREATER THAN lines that take the place of the page's
         first and last lines when there is more to see.  Each carries the start of the page it leads to."""
         lines, count = self._lines[key], len(self._lines[key])

@@ -2,14 +2,12 @@ import tkinter as tk
 import time
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-import numpy as np
-import operator
-import re               # using this in lieu of rstrip in block_analysis() and a few other places, but it's not working
 
 import datalocus
 import selectclass
 import attributes
 import psionics
+import bulkanalysis                 # bulk test statistics and dropdowns, shared with webapp.py
 import gameservices                 # headless command surface (Phase 3)
 import generationconfig             # headless generation knobs (Phase 2)
 from gameevents import EventBus
@@ -197,6 +195,7 @@ class CharacterInterface:
         self.method_frame = tk.Frame()              # all-purpose temp frame
         self.method_label = tk.Label()              # all-purpose temp label
         self.methodiv_label = tk.Label()            # needed in order to reset the header when race is set to "human"
+        self.bulk_sample = bulkanalysis.BulkSample()    # statistics behind the bulk generation report
         self.frameleft = tk.Frame()                 # left frame of bulk generation report
         self.frameright = tk.Frame()                # right frame of bulk generation report
         self.save_frame = tk.Frame()                # save/load screen
@@ -370,9 +369,18 @@ class CharacterInterface:
         self.hps_label['text'] = display_hps                        # assigns attribute column text
         self.th_label['text'] = display_th
 
+    @staticmethod
+    def level_text(char):                           # 0-level units have no display_level
+        return getattr(char, 'display_level', '0')
+
     def update_character_frame(self):
+        if hasattr(self.selected_character, 'next_level'):
+            next_xp, next_class = self.selected_character.next_level
+            next_line = "{:,} xp to next level ({})".format(int(next_xp) - self.selected_character.xp, next_class)
+        else:
+            next_line = "- xp to next level"                        # 0-level units have no next level
         self.chtop_label['text'] = "{}\n{} {} {}"\
-            .format(self.selected_character.character_name, self.selected_character.display_level,
+            .format(self.selected_character.character_name, self.level_text(self.selected_character),
                     self.selected_character.race, self.selected_character.display_class)
         chleft_label_widgets = self.chleft_label.place_slaves()     # we need to completely clear chleft_label...
         for y in chleft_label_widgets:
@@ -387,11 +395,10 @@ class CharacterInterface:
             self.button = tk.Button(self.chleft_label, text=">", relief="flat",
                                     command=lambda increase=x: self.adjust_attribute(increase, 1))
             self.button.place(height=8, width=6, x=120, y=80 + 18 * x)
-        self.chright_label['text'] = "\n{}\n{} years old ({})\n\nXP: {:,}\n    {:,} xp to next level ({})\n\n{}' "\
+        self.chright_label['text'] = "\n{}\n{} years old ({})\n\nXP: {:,}\n    {}\n\n{}' "\
                                      "{}   {} lbs\n\nMovement: {}\u0022\nAlignment: {}\nPsionics: {}"\
             .format(self.selected_character.gender, self.selected_character.age[0], self.selected_character.age[1],
-                    self.selected_character.xp, int(self.selected_character.next_level[0]) - self.selected_character.xp,
-                    self.selected_character.next_level[1], int(self.selected_character.size[0] / 12),
+                    self.selected_character.xp, next_line, int(self.selected_character.size[0] / 12),
                     str(self.selected_character.size[0] % 12) + '"' if self.selected_character.size[0] % 12 > 0 else '',
                     str(self.selected_character.size[1]), self.selected_character.class_movement(),
                     self.selected_character.alignment,
@@ -864,6 +871,7 @@ class CharacterInterface:
         self.create_main_menu_button(self.selection_frame)
 
     def bulk_maker(self):
+        bulkanalysis.reset_switched_off(self.config)    # the OA blend may have changed here or on another screen
         self.selection_body.destroy()
         self.selection_body = tk.Frame(master=self.selection_frame)
         self.selection_body.grid(row=0, column=0, sticky="nsew")
@@ -872,22 +880,10 @@ class CharacterInterface:
         for i in range(12):
             self.selection_body.grid_rowconfigure(i, weight=1, uniform="1")
         option_levels = list(range(1, 17))                          # we begin populating the 5 dropdown arrays
-        eligibility_object, maximums = selectclass.IsEligible(), [18, 18, 18, 18, 18, 18]
-        eligibility_object.eligible(maximums)
-        if self.config.bulk_charclass == "ANY":
-            option_races = ["ANY"] + eligibility_object.eligible_races
-        else:
-            eligibility_object.filtered_eligibility(maximums, self.config.bulk_charclass)
-            option_races = ["ANY"] + eligibility_object.eligible_races
-        eligibility_object = selectclass.IsEligible()
-        eligibility_object.eligible(maximums)
-        if self.config.bulk_race == "ANY":
-            option_classes = ["ANY"] + eligibility_object.eligible_classes
-        else:
-            eligibility_object.filtered_eligibility(maximums, self.config.bulk_race)
-            option_classes = ["ANY"] + eligibility_object.eligible_classes
+        option_races, option_classes = bulkanalysis.filter_choices(
+            self.config.bulk_race, self.config.bulk_charclass, self.config.oa_frequency)    # each narrows the other
         option_samplesizes = [125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-        option_genders = ["ANY", "male", "female"]                  # we create the labels and dropdowns
+        option_genders = bulkanalysis.GENDERS                       # we create the labels and dropdowns
         dropdown_values = [option_levels, option_races, option_classes, option_genders, option_samplesizes]
         label_values = [self.config.level, self.config.bulk_race, self.config.bulk_charclass,
                         self.config.bulk_gender, self.config.samplesize]      # current config values
@@ -903,7 +899,7 @@ class CharacterInterface:
                                   activeforeground='#FFFFFF', width=24)
             class_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
             class_dropdown.grid(row=order * 2 - 1, column=4, columnspan=4, sticky='w')
-        self._generation_settings_panel(self.selection_body)\
+        self._generation_settings_panel(self.selection_body, oa_command=self.bulkoaset)\
             .grid(row=11, column=2, rowspan=2, columnspan=8, sticky='sw', padx=(6, 0))
         self.button = tk.Button(self.selection_body, text="GENERATE UNITS", relief="flat",
                                 command=lambda: self.bulk_outcome())
@@ -930,13 +926,18 @@ class CharacterInterface:
         self.config.set_samplesize(samplesize)
         self.bulk_maker()
 
+    def bulkoaset(self, label):                 # redraws, because the race and class dropdowns follow the blend
+        self.set_oa_blend(label)
+        self.bulk_maker()
+
     def set_dual_class_toggle(self):
         self.config.dual_class_enabled = self.dual_class_var.get()
 
     def set_oa_blend(self, label):
         self.config.set_oa_blend_label(label)   # syncs the selectclass engine value via config
 
-    def _generation_settings_panel(self, parent, include_oa=True, include_dual=True, include_level=False):
+    def _generation_settings_panel(self, parent, include_oa=True, include_dual=True, include_level=False,
+                                   oa_command=None):
         """Build the shared generation-settings rows bound to self.config.
 
         include_oa    -- OA blend dropdown. Only meaningful where a fresh unit is
@@ -947,9 +948,9 @@ class CharacterInterface:
         include_level -- single global level picker, tied to config.level via
                          self.levelset. Used on the Method VI char sheet, which
                          has no intermediate picker screen of its own.
+        oa_command    -- called with the new OA blend in place of set_oa_blend.
 
-        Defaults (oa+dual, no level) preserve the bulk_maker / party_maker call
-        sites unchanged."""
+        Defaults (oa+dual, no level) suit party_maker."""
         panel = tk.Frame(master=parent, bg='#000000')
         if include_oa:
             oa_row = tk.Frame(master=panel, bg='#000000')
@@ -958,7 +959,8 @@ class CharacterInterface:
                      font=('Courier', 12), width=16, anchor='e').pack(side='left')
             self.oa_freq_var = tk.StringVar(oa_row, self.config.oa_blend_label)
             oa_dropdown = tk.OptionMenu(oa_row, self.oa_freq_var,
-                                        *generationconfig.OA_BLEND_OPTIONS.keys(), command=self.set_oa_blend)
+                                        *generationconfig.OA_BLEND_OPTIONS.keys(),
+                                        command=oa_command or self.set_oa_blend)
             oa_dropdown.config(bg='#000000', fg='#FFFFFF', font=('Courier', 12), activebackground='#000000',
                                activeforeground='#FFFFFF', relief="flat", bd=0, highlightthickness=0, padx=0)
             oa_dropdown["menu"].config(bg='#000000', fg='#FFFFFF', font=('Courier', 12))
@@ -988,99 +990,15 @@ class CharacterInterface:
             level_dropdown.pack(side='left', padx=(4, 0))
         return panel
 
-    def multi_sort(self, sorted_proportions, start_end, default, proportional):
-        min_sum, max_sum, keys, temp_dict, count = 0, 0, list(sorted_proportions.keys()), {}, len(sorted_proportions)
-        if default == "default" and proportional:
-            start_end = self.start_end_assigner(1, count, 0)
-        result, display_start, display_end = {}, start_end[0] - 1, start_end[1]
-        for j, key in enumerate(sorted_proportions):
-            if j <= display_start:
-                min_sum += sorted_proportions[key]
-            if display_start <= j < display_end:
-                temp_dict[key] = sorted_proportions[key]
-            if j >= display_end - 1:
-                max_sum += sorted_proportions[key]
-        offset = 0 if len(keys) == 1 else 1
-        rollup = 1 if len(keys) < 3 else 2
-        if proportional:                                    # if sorted proportionally (race, class, gender)
-            result["DisplayValues"] = dict(sorted(temp_dict.items(), key=operator.itemgetter(1), reverse=True))
-            result["ListTop"] = ("OTHER".format(keys[display_start + offset]), min_sum)
-            result["ListBottom"] = ("OTHER ".format(keys[display_end - rollup]), max_sum)
-        else:                                               # if sorted alphabetically (everything else)
-            result["DisplayValues"] = temp_dict
-            result["ListTop"] = ("FEWER THAN {}".format(keys[display_start + offset]), min_sum)
-            result["ListBottom"] = ("GREATER THAN {}".format(keys[display_end - rollup]), max_sum)
-        return result   # {'DisplayValues': {1.0: 936, ...}, 'ListTop': ('OTHER', 1000), 'ListBottom': ...}
-
-    def element_count(self, elem_list, start_end, default, result_sort=True, is_levels=False):
-        element_proportions, sorted_proportions = {}, {}                    # elem_list is what we're sorting
-        distinct_elements = np.unique(np.array(elem_list))                  # distinct_elements is elem_list's DISTINCT
-        for element in distinct_elements:
-            element_proportions[element] = elem_list.count(element)         # creates dictionary, element: count,...
-        if result_sort:                                                     # if true, sorts by key...
-            sorted_proportions = dict(sorted(element_proportions.items(), key=operator.itemgetter(1), reverse=True))
-        else:                                                               # ...if false, sorts by proportion
-            sorted_proportions = dict(sorted(element_proportions.items()))
-        sorted_proportions = self.multi_sort(sorted_proportions, start_end, default, result_sort)
-        if is_levels:                       # replaces key names with vulgar fractions if key is character levels
-            temp_dict = {}                  # sorted_proportions["DisplayValues"]: {3.0: 11, 3.33: 18, 3.5: 21,..., ...}
-            for key in sorted_proportions["DisplayValues"]:
-                temp_dict[self.vulfrac(key)] = sorted_proportions["DisplayValues"][key]
-            sorted_proportions["DisplayValues"] = temp_dict
-        return sorted_proportions           # at this point this is still a dictionary {"Fewer than 60": 26, ...}
-
-    @staticmethod
-    def vulfrac(value):                                 # converts decimal values to vulgar factions
-        excess, final = value % 1, ""
-        if excess > 0:
-            if excess < 0.4:
-                final = str(int(value)) + "⅓"
-            else:
-                final = str(int(value)) + "½" if excess < 0.6 else str(int(value)) + "⅔"
-        else:
-            final = str(int(value))
-        return "0" if final == "0" else final.lstrip("0")
-
-    def percentile_keys(self, sorted_proportions):      # calculates percentage and adds % symbol to key names
-        label, result = [], []                          # labels = keys, results = values
-        for key, value in sorted_proportions.items():
-            label.append(str(key))
-            result.append("{:.1f}".format(100 * value / self.config.samplesize) + "%")
-        return [result, label]
-
-    @staticmethod
-    def block_analysis(data_block):
-        if data_block == "" or not data_block or isinstance(data_block[0], str):  # handles blank, empty, or string lists
-            return ["", "", "", ""]
-        else:
-            medio, minio, maxio = np.median(data_block), min(data_block), max(data_block)
-            return ["{:.3f}".format(np.mean(data_block)),
-                    str(int(medio)) if medio % 1 == 0 else re.sub('.00', '', "{:.2f}".format(medio)),
-                    str(int(minio)) if minio % 1 == 0 else re.sub('.00', '', "{:.2f}".format(minio)),
-                    str(int(maxio)) if maxio % 1 == 0 else re.sub('.00', '', "{:.2f}".format(maxio))]
-
-    @staticmethod
-    def start_end_assigner(start_point, element_count, delta):      # accepts (25, 78, 15), returns [40, 62]
-        start_point = start_point + delta if start_point > -delta else 1
-        end_point = start_point + 21                                # accepts (5, 78, -15), returns [1, 23]
-        if end_point > element_count:
-            start_point = element_count - 21                        # accepts (65, 78, 15), returns [56, 78]
-            end_point = element_count
-        start_point = 1 if start_point < 0 else start_point
-        return [start_point, end_point]                             # can generalize by adding the +/- 22 as a parameter
-
-    def bulk_nav_button(self, start, count, delta, element_list, row, labels, button_label, result_sort):
-        mod_midpoint = self.start_end_assigner(start, count, delta)
-        label = "{:.1f}".format(100 * labels[1] / self.config.samplesize) + "%"
-        self.label = tk.Label(master=self.frameleft, padx=0, pady=0, anchor='e', text=label, justify='right')
+    def bulk_nav_button(self, end, row, key):           # a FEWER THAN, GREATER THAN or OTHER line, which turns the page
+        self.label = tk.Label(master=self.frameleft, padx=0, pady=0, anchor='e', text=end['share'], justify='right')
         self.label.grid(row=row, column=0, sticky='nsew')
-        self.label = tk.Button(master=self.frameright, relief="flat", padx=8, pady=0, anchor='w', text=labels[0],
-                               justify='left',
-                               command=lambda: self.bulk_buttons(element_list, button_label, result_sort,
-                                                                 mod_midpoint))
+        self.label = tk.Button(master=self.frameright, relief="flat", padx=8, pady=0, anchor='w', text=end['label'],
+                               justify='left', command=lambda: self.bulk_buttons(key, end['start']))
         self.label.grid(row=row, column=0, sticky='nsew')
 
-    def bulk_buttons(self, element_list, button_label, result_sort, default: str | tuple | list = "default"):
+    def bulk_buttons(self, key, start=None):            # breaks down one row of the report, such as 'level' or 'race'
+        page = self.bulk_sample.breakdown(key, start)
         self.zoom_frame.destroy()
         self.zoom_frame = tk.Frame(master=self.selection_body)
         self.zoom_frame.grid(row=0, column=1, sticky='nsew')
@@ -1088,7 +1006,7 @@ class CharacterInterface:
             self.zoom_frame.rowconfigure(a, weight=weight, uniform="1")
         for a, weight in enumerate([2, 5]):
             self.zoom_frame.columnconfigure(a, weight=weight, uniform="1")
-        self.method_label = tk.Label(master=self.zoom_frame, text=button_label)
+        self.method_label = tk.Label(master=self.zoom_frame, text=page['label'])
         self.method_label.grid(row=0, column=0, sticky='se')
         self.frameleft = tk.Frame(master=self.zoom_frame)
         self.frameright = tk.Frame(master=self.zoom_frame)
@@ -1100,25 +1018,16 @@ class CharacterInterface:
         for i in range(25):                         # spaces out the result grid
             self.frameleft.rowconfigure(i, weight=1, uniform="1")
             self.frameright.rowconfigure(i, weight=1, uniform="1")
-        element_count = len(np.unique(np.array(element_list)))
-        if default == "default":                    # if this is a default page, display the mid-point
-            start_end = self.start_end_assigner(int(element_count / 2) - 10, element_count, 0)
-        else:
-            start_end = default                     # otherwise display the specified interval
-        label_dict = self.element_count(element_list, start_end, default, result_sort=result_sort,
-                                        is_levels=button_label == "level:")
-        label_lists = self.percentile_keys(label_dict["DisplayValues"])
-        for i, (side, frame, anch) in enumerate(zip(['right', 'left'], [self.frameleft, self.frameright], ['e', 'w'])):
-            for j, key in enumerate(label_lists[0]):                            # populates bulk output labels
-                self.label = tk.Label(master=frame, padx=i*10, pady=0, anchor=anch, text=label_lists[i][j],
-                                      justify=side)
-                self.label.grid(row=j, column=0, sticky='nsew')
-        if start_end[0] > 1 and not (result_sort and default == "default"):     # 2 or more AND not a starter prop sort
-            self.bulk_nav_button(start_end[0], element_count, -20, element_list, 0, label_dict["ListTop"],
-                                 button_label, result_sort)                     # creates FEWER THAN / top button
-        if 21 < start_end[1] < element_count:                                   # 21 or more AND not maxed
-            self.bulk_nav_button(start_end[0], element_count, 20, element_list, 21, label_dict["ListBottom"],
-                                 button_label, result_sort)                     # creates GREATER THAN / bottom button
+        if page['above']:
+            self.bulk_nav_button(page['above'], 0, key)
+        first_row = 1 if page['above'] else 0
+        for j, line in enumerate(page['lines'], first_row):                     # populates bulk output labels
+            self.label = tk.Label(master=self.frameleft, padx=0, pady=0, anchor='e', text=line['share'], justify='right')
+            self.label.grid(row=j, column=0, sticky='nsew')
+            self.label = tk.Label(master=self.frameright, padx=10, pady=0, anchor='w', text=line['value'], justify='left')
+            self.label.grid(row=j, column=0, sticky='nsew')
+        if page['below']:
+            self.bulk_nav_button(page['below'], first_row + len(page['lines']), key)
 
     def bulk_outcome(self):
         self.selection_body.destroy()
@@ -1134,24 +1043,8 @@ class CharacterInterface:
             self.frame.grid_rowconfigure(i, weight=1, uniform="1")
         for i in range(8):
             self.frame.grid_columnconfigure(i, weight=1, uniform="1")
-        # generates character_list and properties lists
-        class_list, race_list, levels, hp_values, armor_class, thac0 = [], [], [], [], [], []
-        strength, intelligence, wisdom, dexterity, constitution, charisma, comeliness = [], [], [], [], [], [], []
-        movement, age, height, weight, gender_count, start, align_list = [], [], [], [], [], time.time(), []
-        psionic_values = []                                         # full psionic_strength per character
-        character_list = gameservices.generate_bulk(self.config)    # context (a) — headless service call
-        # self.save_characters("bulk", character_list)              # saves the bulk volume
-        for aaa in character_list:                                  # generates object property stacks
-            # print(aaa.__dict__)
-            levels.append(np.average(aaa.level)), class_list.append(aaa.display_class), race_list.append(aaa.race)
-            hp_values.append(aaa.hp), movement.append(aaa.class_movement()), armor_class.append(10 + aaa.calculate_ac())
-            thac0.append(20 + aaa.calculate_thaco()), strength.append(aaa.attributes["Str"])
-            intelligence.append(aaa.attributes["Int"]), wisdom.append(aaa.attributes["Wis"])
-            dexterity.append(aaa.attributes["Dex"]), constitution.append(aaa.attributes["Con"])
-            charisma.append(aaa.attributes["Cha"]), comeliness.append(aaa.attributes["Com"]), height.append(aaa.size[0])
-            weight.append(aaa.size[1]), age.append(aaa.age[0]), gender_count.append(aaa.gender)
-            align_list.append(aaa.alignment)
-            psionic_values.append(aaa.psionic_strength)             # 0 = not psionic
+        start = time.time()
+        self.bulk_sample = bulkanalysis.BulkSample(gameservices.generate_bulk(self.config))     # context (a)
         # generates output column headers
         self.sub_frame = tk.Frame(master=self.frame)
         self.sub_frame.grid(row=1, column=3, columnspan=5, sticky='nsew')
@@ -1166,54 +1059,31 @@ class CharacterInterface:
         self.sub_frame.grid(row=2, column=1, rowspan=8, columnspan=2, sticky='nsew')
         self.sub_frame.grid_propagate(False)
         self.sub_frame.grid_columnconfigure(0, weight=1, uniform="1")
-        psionic_pct_labeled = ['psionic' if s > 0 else 'non-psionic' for s in psionic_values]  # breakout on button click
-        psionic_str_only    = [s for s in psionic_values if s > 0]                             # stats for psionic chars only
-        outputs = [levels, hp_values, armor_class, thac0, movement, age, height, weight, psionic_str_only,
-                   "", strength, intelligence, wisdom, dexterity, constitution, charisma, comeliness,
-                   "", class_list, race_list, gender_count, align_list]
-        button_labels = ["level:", "hitpoints:", "armor class:", "thac0:", "movement rate:", "age:", "height:",
-                         "weight:", "psionic strength:", "", "strength:", "intelligence:", "wisdom:", "dexterity:",
-                         "constitution:", "charisma:", "comeliness:", "", "class breakout", "race breakout",
-                         "gender breakout", "alignment breakout"]
-        data_bools = [False, False, False, False, False, False, False, False, True,
-                      False, False, False, False, False, False, False, False, False, True, True, True, True]
-        # button click for "psionic strength:" passes the labeled breakout list, not psionic_str_only
-        psionic_row_index = button_labels.index("psionic strength:")
-        fin_output, out_units = [], ["", "", "", "", '"', "", '"', "", "",
-                                     "", "", "", "", "", "", "", "", "", "", "", "", ""]
-        for h in outputs:
-            fin_output.append(self.block_analysis(h))
         self.dub_frame = tk.Frame(master=self.frame)
         self.dub_frame.grid(row=2, column=3, rowspan=8, columnspan=5, sticky='nsew')
         self.dub_frame.grid_propagate(False)
-        self.dub_frame.grid_columnconfigure(0, weight=1, uniform="1")
         for i in range(4):
             self.dub_frame.grid_columnconfigure(i, weight=1, uniform="1")
-        for j, (label, out_data, units) in enumerate(zip(button_labels, fin_output, out_units)):
+        for j, row in enumerate(self.bulk_sample.rows()):
             self.sub_frame.grid_rowconfigure(j, weight=1, uniform="1")
             self.dub_frame.grid_rowconfigure(j, weight=1, uniform="1")
-            if label == "":                 # if it's going to generate a blank button, make it a label
-                self.button = tk.Label(master=self.sub_frame, anchor='e', text=label)
-            elif j == psionic_row_index:    # psionic strength: display stats, but click shows psionic % breakout
-                self.button = tk.Button(master=self.sub_frame, relief="flat", anchor='e', text=label, justify='right',
-                                        command=lambda: self.bulk_buttons(psionic_pct_labeled,
-                                                                          "psionic strength:", True))
-            else:                           # otherwise, button
-                self.button = tk.Button(master=self.sub_frame, relief="flat", anchor='e', text=label, justify='right',
-                                        command=lambda b=j: self.bulk_buttons(outputs[b], button_labels[b],
-                                                                              data_bools[b]))
+            if row is None:                 # a blank line between groups
+                self.button = tk.Label(master=self.sub_frame, anchor='e', text="")
+            else:
+                self.button = tk.Button(master=self.sub_frame, relief="flat", anchor='e', text=row['label'],
+                                        justify='right', command=lambda key=row['key']: self.bulk_buttons(key))
             self.button.grid(row=j, column=0, sticky='nsew')
-            for k in range(4):
-                self.label = tk.Label(master=self.dub_frame, text=out_data[k]+units)
+            values = row['statistics'] if row and row['statistics'] else [None] * 4     # the breakouts have none
+            for k, value in enumerate(values):
+                self.label = tk.Label(master=self.dub_frame, text=value or "")
                 self.label.grid(row=j, column=k, sticky='nsew')
         # current parameters, displayed in upper left corner of frame
-        user_val = (str(len(character_list)) + " units   level: " + str(self.config.level) + "   race: " +
+        user_val = (str(self.bulk_sample.size) + " units   level: " + str(self.config.level) + "   race: " +
                     str(self.config.bulk_race) + "   class: " + str(self.config.bulk_charclass) +
                     "\nruntime:  " + "{:.0f}".format(1000 * (time.time() - start)) + " ms")
         self.label = tk.Label(master=self.frame, bd=4, fg="#AAAAAA", font=('Courier', 8), text=user_val, justify='left')
         self.label.grid(row=0, column=0, columnspan=5, sticky='nw')
-        self.bulk_buttons(levels, "level:", False)              # establishes a default value for zoom_frame (levels)
-        # self.bulk_buttons(race_list, "race breakout", True)
+        self.bulk_buttons('level')                              # establishes a default value for zoom_frame (levels)
         self.create_main_menu_button(self.selection_frame)
 
     def party_maker(self):          # this generates the "Full Party" control frame
@@ -1529,7 +1399,7 @@ class CharacterInterface:
             display_align.append('\n{}'.format(member.alignment))
             damage_bon = int(member.str_damage_bonus())
             display_dmg.append('\n{0:{1}}'.format(damage_bon, '+' if damage_bon else ''))   # ...-1, 0, +1, etc...
-            levels_d.append('\n{}'.format(member.display_level))
+            levels_d.append('\n{}'.format(self.level_text(member)))
         for b in range(len(self.party) + 1, 9):                        # generates empty character slots
             self.label = tk.Label(self.frame, text=str(b), justify="left", anchor='w')
             self.label.place(height=18, width=274, x=52, y=40 + 18 * b)

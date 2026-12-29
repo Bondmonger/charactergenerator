@@ -236,15 +236,8 @@ class Session:
 
     def set_oa_blend(self, label):
         """Change the OA blend.  A Bulk Maker race or class that the new blend switches off goes back to ANY."""
-        config = self.config
-        config.set_oa_blend_label(label)
-        dropped = []
-        if not bulkanalysis.allowed_by_blend(config.bulk_race, config.oa_frequency):
-            dropped.append(('race', config.bulk_race))
-            config.set_bulk_race(bulkanalysis.ANY)
-        if not bulkanalysis.allowed_by_blend(config.bulk_charclass, config.oa_frequency):
-            dropped.append(('class', config.bulk_charclass))
-            config.set_bulk_charclass(bulkanalysis.ANY)
+        self.config.set_oa_blend_label(label)
+        dropped = bulkanalysis.reset_switched_off(self.config)
         if dropped:
             kinds, names = (' and '.join(words) for words in zip(*dropped))
             self.message = f'No {names} at an OA blend of {label}: Bulk Maker {kinds} set to ANY'
