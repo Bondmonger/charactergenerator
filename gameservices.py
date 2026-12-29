@@ -35,7 +35,8 @@ import random
 import attributes
 import character
 import selectclass
-from savegamestat import PickleHandler
+from party import Party
+from savegamestat import SaveHandler
 
 
 # ===========================================================================
@@ -151,30 +152,26 @@ def adjust_attribute(char, attr, adjustment):
 # ===========================================================================
 # PERSISTENCE COMMANDS
 # ===========================================================================
-# Pickle today; the JSON/Postgres migration replaces the PickleHandler
-# internals without touching these signatures (explicitly out of scope for
-# this refactor per the session brief).
+# Saves are JSON files.  Party.to_dict() and from_dict() decide what goes in
+# them, and SaveHandler only reads and writes, so a database can replace it.
 
 def save_party(party, name, location="party"):
-    handler = PickleHandler(base_directory=location)
-    return handler.save_party(party.members, name)
+    return SaveHandler(base_directory=location).save(party.to_dict(), name)
 
 
 def load_party(party, name, event_bus, location="party"):
-    """Load members into the party, re-injecting the event bus that
-    __getstate__ stripped at save time (relocated from load_characters())."""
-    handler = PickleHandler(base_directory=location)
-    members = handler.load_party(name)
+    """Replace the party's members with a saved party's.  If the save can't be read, or anything in it is wrong, this
+    raises an error and the party is left alone."""
+    loaded = Party.from_dict(SaveHandler(base_directory=location).load(name), event_bus)
     party.clear()
-    for member in members:
-        member.event_bus = event_bus
+    for member in loaded:
         party.add_member(member)
     return party
 
 
 def list_saves(location="party"):
-    return PickleHandler(base_directory=location).list_files()
+    return SaveHandler(base_directory=location).list_files()
 
 
 def delete_save(name, location="party"):
-    return PickleHandler(base_directory=location).delete_party(name)
+    return SaveHandler(base_directory=location).delete(name)

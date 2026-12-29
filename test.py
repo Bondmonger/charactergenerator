@@ -14,6 +14,7 @@ unittest module so it can be run anywhere without extra installs.
 """
 
 import copy
+import json
 import os
 import random
 import sys
@@ -1002,64 +1003,192 @@ class TestDisplayConvention(unittest.TestCase):
 
 
 # ===========================================================================
-# Pickle round-trip tests
+# Saved characters and parties (JSON)
 # ===========================================================================
 
-class TestPickleRoundTrip(unittest.TestCase):
-    """Character and Party must survive a pickle/unpickle cycle."""
+class TestSaveFormat(unittest.TestCase):
+    """Character and Party must come back from a JSON save exactly as they were, and a bad save must be refused."""
 
-    def test_character_pickles_with_event_bus(self):
-        """A Character with a live event_bus must pickle and unpickle cleanly."""
-        import pickle
-        bus = StubEventBus()
-        c = make_fighter(level=4, event_bus=bus)
-        c.rename('Aldric')
-        restored = pickle.loads(pickle.dumps(c))
-        self.assertEqual(restored.character_name, 'Aldric')
-        self.assertEqual(restored.race, c.race)
-        self.assertEqual(restored.classes, c.classes)
-        self.assertEqual(restored.hp, c.hp)
-        self.assertIsNone(restored.event_bus,
-                          "event_bus must be None immediately after unpickling")
+    @staticmethod
+    def _through_json(char, event_bus=None):
+        from character import Character
+        return Character.from_dict(json.loads(json.dumps(char.to_dict(), allow_nan=False)), event_bus)
 
-    def test_character_emits_after_bus_reinjection(self):
-        """After re-injecting event_bus, the restored character must emit events."""
-        import pickle
+    @staticmethod
+    def _fields(char):
+        return {name: value for name, value in vars(char).items() if name != 'event_bus'}
+
+    def _bard(self):
+        ch = make_bard_capable_fighter(level=5)
+        ch.initiate_dual_class('Bard')
+        while ch.level[0] < 6:
+            ch.award_xp(250)
+        ch.initiate_dual_class('Bard')
+        return ch
+
+    def _units(self):                                       # one of every kind of unit
+        from character import Character
+        from mobstatblock import MobStatblock
+        dual, awake, wight, psionic = make_fighter(level=5), make_fighter(level=2), make_fighter(level=4), make_thief()
+        dual.initiate_dual_class('Thief')
+        awake.initiate_dual_class('Thief')
+        while len(awake.classes) == 1:
+            awake.award_xp(500)
+        wight.wightify()
+        psionic.psionic_roll, psionic.psionic_strength = 3, 212
+        with open(os.path.join(PROJECT_ROOT, 'monsters.json')) as fh:
+            monster = json.load(fh)['Mind Flayer']['Mind Flayer']
+        return {
+            'single': make_fighter(level=4), 'psionic': psionic, 'dual': dual, 'awake dual': awake, 'bard': self._bard(),
+            'multiclass': Character(level=5, race='Half-elf', classes=['Cleric', 'Fighter', 'Magic User']),
+            'oriental': Character(level=5, race='Human', classes=['Samurai']),
+            'multiclass ninja': Character(level=5, race='Human', classes=['Bushi', 'Ninja']),
+            '0-level': Character(level=1, race='Human', classes=['0-level']), 'wight': wight,
+            'monster': MobStatblock.from_json(monster),
+        }
+
+    def test_every_kind_of_unit_comes_back_the_same(self):
+        for kind, ch in self._units().items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self._fields(self._through_json(ch)), self._fields(ch))
+
+    def test_random_characters_come_back_the_same(self):
+        import selectclass
+        from character import Character
+        self.addCleanup(selectclass.set_oa_multiplier, selectclass._oa_multiplier)
+        for multiplier in (39, 0, float('inf')):
+            selectclass.set_oa_multiplier(multiplier)
+            for level in (1, 5, 9, 16) * 25:
+                ch = Character(level=level, auto_dual_class=True)
+                self.assertEqual(self._fields(self._through_json(ch)), self._fields(ch))
+
+    def test_loaded_character_plays_on_the_same(self):
+        for kind in ('single', 'multiclass', 'dual', 'awake dual', 'bard'):
+            with self.subTest(kind=kind):
+                original = self._units()[kind]
+                loaded = self._through_json(original)
+                for ch in (original, loaded):
+                    random.seed(7)
+                    for amount in (900, 6000, 25000):
+                        ch.award_xp(amount)
+                        ch.modify_attribute('Con', -1)
+                    ch.drain_level()
+                self.assertEqual(self._fields(loaded), self._fields(original))
+
+    def test_a_save_shares_nothing_with_the_character(self):
+        ch = self._units()['dual']
+        saved = ch.to_dict()
+        loaded, before = ch.from_dict(saved), json.dumps(saved)
+        for unit in (ch, loaded):
+            unit.attributes['Str'] -= 1
+            unit.hp_history[0][0] += 1
+            unit.former_classes[0].hp_rolls[0] += 1
+        self.assertEqual(json.dumps(saved), before)
+
+    def test_loaded_character_uses_the_new_event_bus(self):
         from character import CharacterEventType
-        c = make_fighter(level=4, event_bus=StubEventBus())
-        restored = pickle.loads(pickle.dumps(c))
-        new_bus = StubEventBus()
-        restored.event_bus = new_bus
-        restored.rename('Bertram')
-        self.assertIn(CharacterEventType.CHARACTER_RENAMED, new_bus.types())
-
-    def test_party_pickles_with_event_bus(self):
-        """A Party with members and a live event_bus must pickle and unpickle cleanly."""
-        import pickle
-        from party import Party
         bus = StubEventBus()
-        p = Party(event_bus=bus)
-        p.add_member(make_fighter(level=3))
-        p.add_member(make_thief(level=2))
-        restored = pickle.loads(pickle.dumps(p))
-        self.assertEqual(len(restored.members), 2)
-        self.assertIsNone(restored.event_bus,
-                          "Party event_bus must be None immediately after unpickling")
+        ch = make_fighter(level=4, event_bus=StubEventBus())
+        self.assertNotIn('event_bus', ch.to_dict())
+        self.assertIsNone(self._through_json(ch).event_bus)
+        self._through_json(ch, bus).rename('Bertram')
+        self.assertIn(CharacterEventType.CHARACTER_RENAMED, bus.types())
 
-    def test_dual_class_character_survives_pickle(self):
-        """A dual-classed character must survive a pickle round-trip with
-        dual_class dict intact."""
-        import pickle
-        c = make_fighter(level=5)
-        c.initiate_dual_class('Thief')
-        restored = pickle.loads(pickle.dumps(c))
-        self.assertTrue(restored.former_classes)
-        self.assertEqual(restored.former_classes[-1].charclass, 'Fighter')
-        self.assertEqual(restored.classes[0], 'Thief')
-        self.assertEqual(restored.former_classes[-1].level,
-                         c.former_classes[-1].level)
+    def test_bad_characters_are_refused(self):
+        from character import Character
+        def change(**fields):
+            return lambda data: data.update(fields)
+        def without(name):
+            return lambda data: data.pop(name)
+        former = make_fighter(level=5)
+        former.initiate_dual_class('Thief')
+        record = former.to_dict()['former_classes'][0]
+        for case, damage in {
+            'no version': without('version'), 'newer version': change(version=99), 'missing field': without('former_classes'),
+            'unknown field': change(award_xp=1), 'an event bus': change(event_bus={}), 'text for xp': change(xp='lots'),
+            'fraction for hp': change(hp=4.5), 'true for xp': change(xp=True), 'text for a level': change(level=['9']),
+            'two levels for one class': change(level=[3, 3]), 'no classes': change(classes=[], level=[]),
+            'made-up class': change(classes=['Warlord']), 'made-up race': change(race='Martian'),
+            'too few hp lists': change(hp_history=[[0]]), 'former class not listed': change(former_classes=[record]),
+            'former class with an extra field': change(former_classes=[{**record, 'rank': 1}]),
+            'former class with a field missing': change(former_classes=[{'charclass': 'Fighter'}]),
+        }.items():
+            with self.subTest(case=case):
+                data = make_thief(level=3).to_dict()
+                Character.from_dict(data)                   # fine until it's damaged
+                damage(data)
+                with self.assertRaises(ValueError):
+                    Character.from_dict(data)
+        for data in (None, [], 'Ann', 7, {}):
+            with self.assertRaises(ValueError):
+                Character.from_dict(data)
+
+    def test_party_comes_back_in_order(self):
+        from party import Party
+        party, bus = Party(event_bus=StubEventBus()), StubEventBus()
+        for name, ch in (('Ann', make_thief()), ('Zoë', make_fighter()), ('Bo', self._bard())):
+            ch.character_name = name
+            party.add_member(ch)
+        loaded = Party.from_dict(json.loads(json.dumps(party.to_dict())), bus)
+        self.assertEqual([m.character_name for m in loaded], ['Ann', 'Zoë', 'Bo'])
+        self.assertEqual([self._fields(m) for m in loaded], [self._fields(m) for m in party])
+        self.assertTrue(all(ch.event_bus is bus for ch in (loaded, *loaded)))
+        self.assertEqual(bus.types(), [])                   # opening a save announces nothing by itself
+
+    def test_bad_parties_are_refused(self):
+        from party import Party
+        member = make_fighter().to_dict()
+        for data in (None, [], {}, {'members': None}, {'members': [None]}, {'members': [member] * (Party.MAX_SIZE + 1)}):
+            with self.assertRaises(ValueError):
+                Party.from_dict(data)
 
 
+class TestSaveHandler(unittest.TestCase):
+
+    def setUp(self):
+        from savegamestat import SaveHandler
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder, self.handler = folder.name, SaveHandler(folder.name)
+
+    def test_save_list_load_delete(self):
+        self.assertTrue(self.handler.save({'members': ['Zoë']}, 'Slot 1'))
+        self.assertEqual(os.listdir(self.folder), ['Slot 1.json'])
+        self.assertEqual(list(self.handler.list_files()), ['Slot 1'])
+        self.assertEqual(self.handler.load('Slot 1'), {'members': ['Zoë']})
+        with mock.patch('builtins.print'):
+            self.assertTrue(self.handler.delete('Slot 1'))
+            self.assertFalse(self.handler.delete('Slot 1'))
+        self.assertEqual(self.handler.list_files(), {})
+        with self.assertRaises(FileNotFoundError):
+            self.handler.load('Slot 1')
+
+    def test_failed_save_keeps_the_one_before(self):
+        self.handler.save({'members': []}, 'Slot 1')
+        with mock.patch('builtins.print'):
+            self.assertFalse(self.handler.save({'members': [object()]}, 'Slot 1'))
+        self.assertEqual(self.handler.load('Slot 1'), {'members': []})
+        self.assertEqual(os.listdir(self.folder), ['Slot 1.json'])
+
+    def test_names_stay_inside_the_folder(self):
+        for name in ('', '../Slot 1', '..\\Slot 1', 'a/b', 'C:Slot 1'):
+            for action in (self.handler.load, self.handler.delete, lambda n: self.handler.save({}, n)):
+                with self.assertRaises(ValueError):
+                    action(name)
+
+    def test_pickle_saves_are_not_listed(self):             # opening a pickle can run code, so nothing here does
+        with open(os.path.join(self.folder, 'Slot 1.pkl'), 'wb') as fh:
+            fh.write(b'old')
+        self.assertEqual(self.handler.list_files(), {})
+
+    def test_nothing_imports_pickle(self):
+        import ast
+        for filename in [*TestDomainHeadlessness.DOMAIN_MODULES, 'characterinterface.py']:
+            with open(os.path.join(PROJECT_ROOT, filename), encoding='utf-8') as fh:
+                for node in ast.walk(ast.parse(fh.read())):
+                    names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                        [node.module] if isinstance(node, ast.ImportFrom) else []
+                    self.assertNotIn('pickle', names, filename)
 
 
 class TestDualClassDrain(unittest.TestCase):
@@ -2595,48 +2724,6 @@ class TestDormancy(unittest.TestCase):
                 self.assertIn(f'Thief {thief_level}|Fighter {fighter_level}', message)
 
 
-class TestOldSaves(unittest.TestCase):
-    """Characters saved before 2026-12-28 carried a dual_class dict in place of former_classes."""
-
-    @staticmethod
-    def _reload(ch, dual_class):                            # through __setstate__, as unpickling an old save does
-        from character import Character
-        state = copy.deepcopy(ch.__getstate__())
-        del state['former_classes']
-        state['dual_class'] = dual_class
-        restored = Character.__new__(Character)
-        restored.__setstate__(state)
-        return restored
-
-    def test_single_class(self):
-        restored = self._reload(make_fighter(level=3), None)
-        self.assertEqual(restored.former_classes, [])
-        self.assertFalse(hasattr(restored, 'dual_class'))
-
-    def test_dual_class(self):
-        ch = make_fighter(level=5)
-        ch.initiate_dual_class('Thief')
-        former = ch.former_classes[0]
-        restored = self._reload(ch, {'original': 'Fighter', 'destination': 'Thief', 'original_level': former.level,
-                                     'original_hp': [former.hp_rolls[:], [former.con]], 'frozen_xp': former.xp})
-        self.assertEqual(restored.former_classes, ch.former_classes)
-
-    def test_bard(self):
-        import generatecharacter as gc
-        ch = make_bard_capable_fighter(level=5)
-        ch.initiate_dual_class('Bard')
-        while ch.level[0] < 6:
-            ch.award_xp(250)
-        ch.initiate_dual_class('Bard')
-        fighter, thief = ch.former_classes
-        old = {'original': 'Thief', 'destination': 'Bard', 'original_level': thief.level, 'fighter_level': fighter.level,
-               'original_hp': [thief.hp_rolls[:], fighter.hp_rolls[:], [thief.con, fighter.con]], 'intended_class': 'Bard',
-               'frozen_xp': thief.xp, 'fighter_frozen_xp': fighter.xp}
-        self.assertEqual(self._reload(ch, old).former_classes, ch.former_classes)
-        del old['fighter_frozen_xp']                        # older still: falls back to the level's minimum
-        self.assertEqual(self._reload(ch, old).former_classes[0].xp, int(gc.return_xp('Fighter')[fighter.level - 1]))
-
-
 class TestDualClassXP(unittest.TestCase):
     """XP at dual-class transitions (owner ruling, 2026-12-21): the class being
     left freezes the xp held at that moment and the new class starts at 0.
@@ -3772,12 +3859,17 @@ class TestWebApp(unittest.TestCase):
         import gameservices
         from party import Party
         self.fill_party('Ann')
-        with open(os.path.join(self.webapp.SAVE_FOLDER, 'Slot 1.pkl'), 'wb') as fh:
-            fh.write(b'not a save')
-        old = Party()                                   # a character from before a newer field existed
-        old.add_member(make_fighter(level=2))
-        del old.get_member(0).former_classes
-        gameservices.save_party(old, 'Slot 2', location=self.webapp.SAVE_FOLDER)
+        with open(os.path.join(self.webapp.SAVE_FOLDER, 'Slot 1.json'), 'w') as fh:
+            fh.write('not a save')
+        other = Party()
+        other.add_member(make_fighter(level=2))
+        gameservices.save_party(other, 'Slot 2', location=self.webapp.SAVE_FOLDER)
+        path = os.path.join(self.webapp.SAVE_FOLDER, 'Slot 2.json')
+        with open(path, encoding='utf-8') as fh:
+            damaged = json.load(fh)
+        del damaged['members'][0]['former_classes']
+        with open(path, 'w', encoding='utf-8') as fh:
+            json.dump(damaged, fh)
         for slot in (1, 2):
             self.send('load-party', expect=409, slot=slot)
             state = self.client.get('/api/state').json()

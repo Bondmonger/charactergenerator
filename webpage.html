@@ -808,7 +808,8 @@ function draw() {
   try { sessionStorage.setItem('screen', screen); } catch { /* storage is off: a refresh starts at the menu */ }
   drawCommands();
   drawNavigation();
-  if (focused && mode !== 'name' && mode !== 'dual-class') focusOn(focused);
+  const leftTab = focused?.startsWith('screen ') && focused !== `screen ${screen}`;       // a hotkey went elsewhere
+  if (focused && !leftTab && mode !== 'name' && mode !== 'dual-class') focusOn(focused);
   setting?.focus();
 }
 
@@ -817,6 +818,12 @@ function focusOn(key) {
 }
 
 // ----------------------------------------------------------------- set-up
+
+// A mouse click leaves the button focused, and the next key pressed would draw a green outline on it.  Only keep focus
+// on buttons reached with the keyboard (detail is 0 for those).  Capture, so it's gone before the button acts.
+document.addEventListener('click', event => {
+  if (event.detail && event.target.closest('button')) document.activeElement?.blur();
+}, true);
 
 document.addEventListener('keydown', event => {
   if (!state || working || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;

@@ -95,13 +95,22 @@ class Party:
     def size(self) -> int:
         return len(self.members)                    # returns porty size
 
-    def __getstate__(self):                          # strip event_bus before pickling
-        state = self.__dict__.copy()
-        state['event_bus'] = None
-        return state
+    def to_dict(self) -> dict:                       # plain types only, ready for JSON
+        return {'members': [member.to_dict() for member in self.members]}
 
-    def __setstate__(self, state):                   # restore from pickle; event_bus left None — caller re-injects
-        self.__dict__.update(state)
+    @classmethod
+    def from_dict(cls, data: dict, event_bus=None):  # raises ValueError if anything is wrong; see Character.from_dict()
+        from character import Character
+        members = data.get('members') if isinstance(data, dict) else None
+        if not isinstance(members, list):
+            raise ValueError('this is not a saved party')
+        if len(members) > cls.MAX_SIZE:
+            raise ValueError(f'a party holds {cls.MAX_SIZE}, and this one has {len(members)}')
+        party = cls()                                # no bus yet, so loading announces nothing
+        for member in members:
+            party.add_member(Character.from_dict(member, event_bus))
+        party.event_bus = event_bus
+        return party
 
     def __len__(self) -> int:
         return len(self.members)

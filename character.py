@@ -7,8 +7,9 @@ import charalign
 import generatecharacter
 import selectclass
 import datalocus
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
+import copy
 import json
 import os
 import psionics
@@ -39,18 +40,67 @@ class FormerClass:
     con: int                # the total con bonus on those rolls when it was left
 
 
-def _former_classes_from_dual_class(old) -> list:
-    """Convert the dual_class dict that characters carried in older saves.  A Bard's held both of its earlier classes."""
-    if old is None:
-        return []
-    rolls, con = old['original_hp'][:-1], old['original_hp'][-1]
-    latest = FormerClass(old['original'], old['original_level'], old['frozen_xp'], rolls[0], con[0])
-    if 'fighter_level' not in old:
-        return [latest]
-    fighter_level, fighter_xp = old['fighter_level'], old.get('fighter_frozen_xp')
-    if fighter_xp is None:                              # Bards saved before this key existed: the level's minimum
-        fighter_xp = int(generatecharacter.return_xp('Fighter')[fighter_level - 1])
-    return [FormerClass('Fighter', fighter_level, fighter_xp, rolls[1], con[1]), latest]
+# ---------------------------------------------------------------------------
+# Saved characters
+# ---------------------------------------------------------------------------
+# to_dict() writes every field a character has; from_dict() accepts only the fields below, each of the right kind.
+# A new field on Character must be added here (test.py checks), and if older saves would then be wrong or incomplete,
+# raise SAVE_VERSION and have from_dict() bring the older version up to date.
+# ---------------------------------------------------------------------------
+
+SAVE_VERSION = 1
+
+
+def _whole(value):                                      # JSON's true and false would otherwise pass as 1 and 0
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _text(value):
+    return isinstance(value, str)
+
+
+def _list_of(check):
+    return lambda value: isinstance(value, list) and all(check(item) for item in value)
+
+
+def _table_of(check):
+    return lambda value: isinstance(value, dict) and all(_text(key) and check(item) for key, item in value.items())
+
+
+def _exactly(*checks):                                  # a list with one item for each check, in order
+    return lambda value: (isinstance(value, list) and len(value) == len(checks)
+                          and all(check(item) for check, item in zip(checks, value)))
+
+
+def _optional(check):
+    return lambda value: value is None or check(value)
+
+
+_COMMON_FIELDS = {                                      # every unit has these
+    'character_name': _text, 'race': _text, 'classes': _list_of(_text), 'alignment': _text, 'gender': _text,
+    'attributes': _table_of(_whole), 'excess': _table_of(_whole), 'xp': _whole, 'level': _list_of(_whole), 'hp': _whole,
+    'age': _exactly(_whole, _text, _text, _table_of(_whole), _whole), 'size': _list_of(_whole), 'display_class': _text,
+}
+_CLASSED_FIELDS = {                                     # every unit with a class has these too; others may
+    'next_level': _exactly(_whole, _text), 'display_level': _text, 'hp_history': _list_of(_list_of(_whole)),
+    'psionic_roll': _whole, 'psionic_strength': _whole, 'intended_class': _optional(_text),
+    'former_classes': _list_of(lambda value: isinstance(value, dict)),
+}
+_MOB_FIELDS = dict.fromkeys(('ac', 'thac0', 'hit_dice', 'movement', 'mob_data'), lambda value: True)    # from monsters.json
+_FORMER_FIELDS = {'charclass': _text, 'level': _whole, 'xp': _whole, 'hp_rolls': _list_of(_whole), 'con': _whole}
+
+
+def _check_fields(data, allowed, required):             # raises ValueError at the first thing that's wrong
+    if not isinstance(data, dict):
+        raise ValueError('this is not a saved character')
+    for name in required:
+        if name not in data:
+            raise ValueError(f'{name} is missing')
+    for name, value in data.items():
+        if name not in allowed:
+            raise ValueError(f"{name} isn't a field this version knows")
+        if not allowed[name](value):
+            raise ValueError(f"{name} can't be {str(value)[:60]!r}")
 
 
 class Character:
@@ -688,16 +738,46 @@ class Character:
             mv_rate = int(0.5 + (result[0][self.gender == 'female'] * class_modifier / 12))
             return mv_rate                                      # returned value is a rounded race_mod * class_mod
 
-    def __getstate__(self):                          # strip event_bus before pickling (holds tkinter references)
-        state = self.__dict__.copy()
-        state['event_bus'] = None
-        return state
+    def to_dict(self) -> dict:                       # everything but the event bus, in plain types that JSON can hold
+        data = {name: copy.deepcopy(value) for name, value in vars(self).items() if name != 'event_bus'}
+        if 'former_classes' in data:
+            data['former_classes'] = [asdict(former) for former in data['former_classes']]
+        return {'version': SAVE_VERSION, **data}
 
-    def __setstate__(self, state):                   # restore from pickle; event_bus left None — caller re-injects
-        if 'dual_class' in state:                    # saved before 2026-12-28
-            state = dict(state)
-            state['former_classes'] = _former_classes_from_dual_class(state.pop('dual_class'))
-        self.__dict__.update(state)
+    @classmethod
+    def from_dict(cls, data: dict, event_bus=None):
+        """Rebuild a character from to_dict().  Saved data isn't trusted: anything missing, unknown or of the wrong kind
+        raises ValueError, and no code from the save is ever run."""
+        data = copy.deepcopy(data)
+        version = data.pop('version', None) if isinstance(data, dict) else None
+        if version != SAVE_VERSION:
+            raise ValueError(f"this character was saved as version {version!r}, and this program reads {SAVE_VERSION}")
+        classed = data.get('classes') != ['0-level']            # 0-level units, wights and other monsters have fewer
+        _check_fields(data, {**_COMMON_FIELDS, **_CLASSED_FIELDS, **_MOB_FIELDS},
+                      [*_COMMON_FIELDS, *_CLASSED_FIELDS] if classed else _COMMON_FIELDS)
+        for former in data.get('former_classes', []):
+            _check_fields(former, _FORMER_FIELDS, _FORMER_FIELDS)
+        if 'former_classes' in data:
+            data['former_classes'] = [FormerClass(**former) for former in data['former_classes']]
+        if classed:
+            cls._check_consistency(data)
+        char = cls.__new__(cls)                                 # skips __init__, which would roll a new character
+        char.event_bus = event_bus
+        vars(char).update(data)
+        return char
+
+    @staticmethod
+    def _check_consistency(data) -> None:                       # parts that are each fine but don't belong together
+        classes, former = data['classes'], data['former_classes']
+        known = set(selectclass.race_class_data()['charclass'])         # the names in attributemins.csv
+        for name in [data['race'], *classes, *(record.charclass for record in former)]:
+            if name not in known:
+                raise ValueError(f"{name[:60]!r} isn't a race or class")
+        if not classes or len(data['level']) != len(classes):
+            raise ValueError('there must be one level for each class')
+        rolls = 1 + len(former) if former else len(classes)     # one list of hp rolls for each class, then the con list
+        if len(data['hp_history']) != rolls + 1 or len(data['hp_history'][-1]) != rolls:
+            raise ValueError("the hit points don't match the classes")
 
     def calculate_alignment(self, classes=None):    # classes override: designated Bards roll as Bard
         classes = self.classes if classes is None else classes
