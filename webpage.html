@@ -20,16 +20,16 @@
   /* Where commands sit just above the navigation bar, messages appear above them, unframed (owner ruling) */
   footer:has(#commands:not([hidden])) #message { border-color: transparent; }
   [hidden] { display: none !important; }
-  #sheet-screen { display: grid; grid-template-columns: 18ch minmax(54ch, 1fr) minmax(38ch, 44ch); grid-template-rows: auto 1fr auto;
-                  grid-template-areas: "title title party" "scores details party" "scores details settings"; }
+  #sheet-screen { display: grid; grid-template-columns: 18ch minmax(54ch, 1fr) minmax(38ch, 44ch); grid-template-rows: auto auto 1fr auto;
+                  grid-template-areas: "header header header" "title title party" "scores details party" "scores details settings"; }
   #full-top { display: grid; grid-template-columns: 1fr 21ch 1fr; }      /* settings, actions, pie: as on the desktop */
   #full-top > div { grid-area: auto; }
   #full-actions { display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 1em; }
   #full-actions .command { text-align: center; }
   #full-top #settings { align-content: center; gap: 1em; }
-  /* Party Maker and Bulk Maker: only the title and navigation bar are framed (owner ruling); the other borders are
-     there but unseen */
-  #full-top .panel, #full-screen:not([hidden]) ~ #roster, #full-screen:not([hidden]) ~ footer #message,
+  /* Party Roster, Party Maker and Bulk Maker: only the title, commands and navigation bar are framed (owner ruling);
+     the other borders are there but unseen */
+  #full-top .panel, #roster, #full-screen:not([hidden]) ~ footer #message,
   #bulk-top .panel, #bulk-report .panel, #bulk-screen:not([hidden]) ~ footer #message { border-color: transparent; }
   .panel { border: 4px ridge var(--bevel); padding: 6px 10px; min-width: 0; }
   select, input, button { font: inherit; color: var(--bright); background: var(--black); border-radius: 0; }
@@ -38,6 +38,7 @@
 
   #title { grid-area: title; font-size: inherit; font-weight: normal; color: var(--bright); min-height: calc(2.5em + 20px);
            white-space: pre-line; overflow-wrap: anywhere; }
+  #sheet-header { grid-area: header; }
   #scores { grid-area: scores; }
   #details { grid-area: details; }
   #party { grid-area: party; }
@@ -165,7 +166,7 @@
   @media (max-width: 1100px) {
     main { padding: 6px; min-height: 100vh; }           /* stacked screens differ in height: use the window's */
     #sheet-screen { grid-template-columns: 18ch 1fr; grid-template-rows: none;
-                    grid-template-areas: "title title" "scores details" "party party" "settings settings"; }
+                    grid-template-areas: "header header" "title title" "scores details" "party party" "settings settings"; }
     #full-top, #bulk-top { grid-template-columns: 1fr; }
     #bulk-report { grid-template-columns: 60ch 1fr; }
     #bulk-sample { min-height: calc(3.75em + 20px); }      /* room to wrap */
@@ -187,7 +188,7 @@
   }
   @media (max-width: 720px) {
     body { font-size: 14px; }
-    #sheet-screen { grid-template-columns: 1fr; grid-template-areas: "title" "scores" "details" "party" "settings"; }
+    #sheet-screen { grid-template-columns: 1fr; grid-template-areas: "header" "title" "scores" "details" "party" "settings"; }
     #title { min-height: calc(3.75em + 20px); }      /* room for the longest race and class to wrap */
     #message { min-height: calc(3.75em + 20px); }
     #scores { display: flex; gap: 6ch; }
@@ -217,6 +218,7 @@
     <div class="choices"><div id="races" class="panel"></div><div id="classes" class="panel"></div></div>
   </section>
   <section id="sheet-screen" hidden>
+    <div id="sheet-header" class="panel">CHARACTER SHEET</div>
     <h1 id="title" class="panel"></h1>
     <div id="scores" class="panel"><dl id="combat"></dl><dl id="attributes"></dl></div>
     <dl id="details" class="panel"></dl>
@@ -239,7 +241,7 @@
     <div id="full-top"><div id="full-actions" class="panel"></div><div id="archetypes" class="panel"></div></div>
   </section>
   <section id="expanded-screen" hidden>
-    <div class="panel">Party Roster</div>
+    <div class="panel">PARTY ROSTER</div>
   </section>
   <section id="bulk-screen" hidden>
     <div class="panel">BULK MAKER</div>
