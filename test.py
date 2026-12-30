@@ -3275,6 +3275,7 @@ class TestDomainHeadlessness(unittest.TestCase):
         'heightweight.py', 'party.py', 'psionics.py', 'mobstatblock.py',
         'mob_statblock_converter.py', 'charalign.py',
         'generationconfig.py', 'gameservices.py', 'bulkanalysis.py', 'webapp.py',
+        'database.py',
     ]
 
     def test_no_domain_module_imports_tkinter(self):
@@ -3606,6 +3607,98 @@ class TestBulkAnalysis(unittest.TestCase):
 
 
 # ===========================================================================
+# DATABASE (database.py)
+# ===========================================================================
+
+def open_test_database(test):
+    """An empty database for one test.  It's SQLite, held in memory, so the tests don't need PostgreSQL.  To run them
+    on PostgreSQL, set TEST_DATABASE_URL to a database that holds nothing else: its tables are deleted each time."""
+    import database
+    import sqlalchemy
+    url = os.environ.get('TEST_DATABASE_URL')
+    if url:
+        engine = database.make_engine(url)
+        database.tables.drop_all(engine)
+    else:
+        engine = database.make_engine('sqlite://', poolclass=sqlalchemy.StaticPool,
+                                      connect_args={'check_same_thread': False})
+
+        @sqlalchemy.event.listens_for(engine, 'connect')
+        def check_references(connection, _):            # SQLite only does this when asked
+            connection.execute('PRAGMA foreign_keys=ON')
+    test.addCleanup(engine.dispose)
+    return database.Database(engine)
+
+
+class TestDatabase(unittest.TestCase):
+    def setUp(self):
+        self.database = open_test_database(self)
+
+    def test_each_sign_in_has_one_player(self):
+        ann = self.database.player_for('google', '1')
+        self.assertEqual(self.database.player_for('google', '1'), ann)
+        self.assertNotEqual(self.database.player_for('google', '2'), ann)
+        self.assertNotEqual(self.database.player_for('local', '1'), ann)
+
+    def test_players_have_separate_slots(self):
+        ann, bob = (self.database.player_for('google', name) for name in ('ann', 'bob'))
+        self.database.save_party(ann, 1, {'members': ['A']})
+        self.assertEqual((self.database.load_party(bob, 1), self.database.list_saves(bob)), (None, {}))
+        self.database.save_party(bob, 1, {'members': ['B']})
+        self.assertTrue(self.database.delete_save(bob, 1))
+        self.assertFalse(self.database.delete_save(bob, 1))
+        self.assertEqual(self.database.load_party(ann, 1), {'members': ['A']})
+
+    def test_saving_again_overwrites(self):
+        from datetime import datetime, timedelta, timezone
+        ann = self.database.player_for('google', 'ann')
+        for members in (['A'], ['A', 'B']):
+            self.database.save_party(ann, 4, {'members': members})
+        self.assertEqual(self.database.load_party(ann, 4), {'members': ['A', 'B']})
+        (slot, saved), = self.database.list_saves(ann).items()
+        self.assertEqual(slot, 4)
+        self.assertLess(abs(datetime.now(timezone.utc) - saved), timedelta(minutes=1))
+
+    def test_characters_survive_exactly(self):
+        import gameservices
+        from generationconfig import GenerationConfig
+        from party import Party
+        ann = self.database.player_for('google', 'ann')
+        config = GenerationConfig()
+        config.set_level(12)
+        for _ in range(25):
+            party = Party()
+            for _ in range(8):
+                party.add_member(gameservices.generate_character(config, event_bus=None))
+            party.get_member(0).character_name = 'Zoë "O\'Neil" \\ 龍 \x00'
+            self.database.save_party(ann, 1, party.to_dict())
+            loaded = self.database.load_party(ann, 1)
+            self.assertEqual(Party.from_dict(loaded).to_dict(), party.to_dict())
+
+    def test_deleting_a_player_deletes_everything_of_theirs(self):
+        import database
+        import sqlalchemy
+        ann, bob = (self.database.player_for('google', name) for name in ('ann', 'bob'))
+        for player in (ann, bob):
+            self.database.save_party(player, 1, {'members': []})
+        with self.database.engine.begin() as db:
+            db.execute(database.players.delete().where(database.players.c.id == ann))
+            for table in (database.sign_ins, database.saves):
+                self.assertEqual(db.scalars(sqlalchemy.select(table.c.player_id)).all(), [bob])
+
+    def test_missing_password_is_explained(self):
+        import database
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ):
+            os.environ.pop('DATABASE_PASSWORD', None)
+            with self.assertRaisesRegex(database.DatabaseProblem, 'DATABASE_PASSWORD='):
+                database.open_database(os.path.join(folder, '.env'))
+
+    def test_password_file_is_never_committed(self):
+        with open(os.path.join(PROJECT_ROOT, '.gitignore')) as fh:
+            self.assertIn('.env', fh.read().split())
+
+
+# ===========================================================================
 # WEB PAGE (webapp.py)
 # ===========================================================================
 
@@ -3622,9 +3715,8 @@ class TestWebApp(unittest.TestCase):
         patcher = mock.patch.object(webapp, 'sessions', self.sessions)
         patcher.start()
         self.addCleanup(patcher.stop)
-        folder = tempfile.TemporaryDirectory()          # never the real save folder
-        self.addCleanup(folder.cleanup)
-        patcher = mock.patch.object(webapp, 'SAVE_FOLDER', folder.name)
+        self.database = open_test_database(self)        # never the real one
+        patcher = mock.patch.object(webapp, 'db', self.database)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.client = TestClient(webapp.app)
@@ -4014,24 +4106,42 @@ class TestWebApp(unittest.TestCase):
         self.send('save-party', expect=409, slot=1)
 
     def test_unreadable_save_leaves_party_alone(self):
-        import gameservices
         from party import Party
         self.fill_party('Ann')
-        with open(os.path.join(self.webapp.SAVE_FOLDER, 'Slot 1.json'), 'w') as fh:
-            fh.write('not a save')
+        owner = self.webapp.save_owner()
+        self.database.save_party(owner, 1, 'not a save')
         other = Party()
         other.add_member(make_fighter(level=2))
-        gameservices.save_party(other, 'Slot 2', location=self.webapp.SAVE_FOLDER)
-        path = os.path.join(self.webapp.SAVE_FOLDER, 'Slot 2.json')
-        with open(path, encoding='utf-8') as fh:
-            damaged = json.load(fh)
+        damaged = other.to_dict()
         del damaged['members'][0]['former_classes']
-        with open(path, 'w', encoding='utf-8') as fh:
-            json.dump(damaged, fh)
+        self.database.save_party(owner, 2, damaged)
         for slot in (1, 2):
             self.send('load-party', expect=409, slot=slot)
             state = self.client.get('/api/state').json()
             self.assertEqual([m['name'] for m in state['party']], ['Ann'])
+
+    def test_saves_outlive_the_session(self):
+        self.fill_party('Ann', 'Bob')
+        self.send('save-party', slot=3)
+        other = self.new_visitor()                      # shared by everyone until people can sign in
+        party = other.post('/api/load-party', json={'slot': 3}).json()['party']
+        self.assertEqual([m['name'] for m in party], ['Ann', 'Bob'])
+
+    def test_failed_database_changes_nothing(self):
+        from sqlalchemy.exc import OperationalError
+        self.fill_party('Ann')
+        self.send('drain-level')
+        failure = OperationalError('SELECT', {}, Exception('no connection'))
+        with mock.patch.object(self.database, 'player_for', side_effect=failure):
+            self.assertIn('database', self.send('save-party', expect=503, slot=1)['detail'])
+            self.send('load-party', expect=503, slot=1)
+            self.assertEqual(self.client.get('/api/saves').status_code, 503)
+        state = self.client.get('/api/state').json()
+        self.assertEqual(([m['name'] for m in state['party']], state['unsaved']), (['Ann'], True))
+
+    def test_save_date_wording(self):
+        from datetime import datetime
+        self.assertEqual(self.webapp.save_date(datetime(2025, 2, 3, 13, 5)), 'Feb 3, 2025\n01:05 PM')
 
     # ---------------------------------------------------------- Bulk Maker
 

@@ -1,3 +1,6 @@
+# soemethhing to do with the database
+.env
+
 # Python setup and temporary files
 .venv/
 venv/

@@ -7,23 +7,26 @@ There are no game rules here.  Every command calls gameservices or Party, the sa
 app uses, and every reply is the whole screen (Session.state), which webpage.html then draws.
 
 Each browser gets a Session of its own, held in memory and found again by a cookie (see Sessions).  It is
-lost when the server stops, or after a day without use, unless the party is saved.  For now everyone still
-shares the eight save slots, which go in the same "party" folder, in the same format, as the desktop app's.
-Separate saves come with accounts and the database.
+lost when the server stops, or after a day without use, unless the party is saved.  Saves go in a PostgreSQL
+database (see database.py), not the desktop app's "party" folder.  Until players can sign in, everyone shares
+the eight save slots.
 """
 
 import os
 import secrets
+import sys
 import threading
 import time
 from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 import attributes
 import bulkanalysis
+import database
 import datalocus
 import gameservices
 import psionics
@@ -36,7 +39,6 @@ from party import Party, PartyEventType
 
 PROJECT_FOLDER = os.path.dirname(os.path.abspath(__file__))
 PAGE_PATH = os.path.join(PROJECT_FOLDER, 'webpage.html')
-SAVE_FOLDER = os.path.join(PROJECT_FOLDER, 'party')     # shared with the desktop app
 SAVE_SLOTS = 8
 ATTRIBUTES = ('Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com')
 SESSION_COOKIE = 'chargen_session'
@@ -262,11 +264,10 @@ class Session:
                 'samplesize': config.samplesize, 'races': races, 'classes': classes, 'sample': self.bulk_settings,
                 'rows': self.bulk.rows(), 'breakdown': self.bulk.breakdown(*self.bulk_view)}
 
-    def load(self, name):
+    def load(self, name, data):
         """Load a saved party.  It is opened and checked separately first, so if anything is wrong with the
         save, the current party is left alone."""
-        loaded = Party()
-        gameservices.load_party(loaded, name, self.event_bus, location=SAVE_FOLDER)
+        loaded = Party.from_dict(data, self.event_bus)
         for member in loaded:
             party_row(member)
             if is_classed(member):
@@ -354,11 +355,23 @@ class Sessions:
 
 
 sessions = Sessions()
+db = None                                               # the Database, opened when the server starts
 app = FastAPI(title="1E AD&D Character Generator")
 
 
 def refuse(reason):                                     # the command isn't available right now
     raise HTTPException(status_code=409, detail=reason)
+
+
+@app.exception_handler(SQLAlchemyError)
+def database_failed(request, error):                    # any command that needs the database, when it isn't working
+    print(f'Database error in {request.url.path}: {error!r}')
+    return JSONResponse(status_code=503, content={
+        'detail': "The database isn't working, so nothing was changed. The details are in PyCharm's Run window."})
+
+
+def save_owner():                                       # one stand-in player for everyone, until people can sign in
+    return db.player_for('local', 'everyone')
 
 
 def open_session(request, response, replace_lost):
@@ -702,12 +715,16 @@ def bulk_breakdown(view: BulkView, session: Visitor):   # looks at the last samp
 
 # ---------------------------------------------------------------------- saves
 
+def save_date(saved):                                   # "Feb 3, 2025", then "1:19 AM" on a line of its own
+    return f"{saved:%b} {saved.day}, {saved.year}\n{saved:%I:%M %p}"
+
+
 @app.get('/api/saves')
 def saves():
     with engine_lock:
-        dates = gameservices.list_saves(location=SAVE_FOLDER)
-    names = [f'Slot {number}' for number in range(1, SAVE_SLOTS + 1)]
-    return [{'name': name, 'saved': dates[name] if name in dates else None} for name in names]
+        dates = db.list_saves(save_owner())
+    return [{'name': f'Slot {number}', 'saved': save_date(dates[number]) if number in dates else None}
+            for number in range(1, SAVE_SLOTS + 1)]
 
 
 @app.post('/api/save-party')
@@ -715,8 +732,7 @@ def save_party(slot: Slot, session: Visitor):           # overwrites; the page a
     def action():
         if session.party.is_empty():
             refuse('There is no party to save.')
-        if not gameservices.save_party(session.party, slot.save_name, location=SAVE_FOLDER):
-            refuse(f"{slot.save_name} couldn't be saved. The details are in PyCharm's Run window.")
+        db.save_party(save_owner(), slot.slot, session.party.to_dict())
         session.unsaved = False
         session.message = f'The party has been saved in {slot.save_name}'
     return command(session, action)
@@ -725,10 +741,11 @@ def save_party(slot: Slot, session: Visitor):           # overwrites; the page a
 @app.post('/api/load-party')
 def load_party(slot: Slot, session: Visitor):
     def action():
-        if slot.save_name not in gameservices.list_saves(location=SAVE_FOLDER):
+        data = db.load_party(save_owner(), slot.slot)
+        if data is None:
             refuse(f'{slot.save_name} is empty.')
         try:
-            session.load(slot.save_name)
+            session.load(slot.save_name, data)
         except Exception as error:                      # a damaged save, or one from a much older version
             print(f'Could not load {slot.save_name}: {error!r}')
             refuse(f"{slot.save_name} couldn't be opened, so your current party is unchanged. "
@@ -739,12 +756,16 @@ def load_party(slot: Slot, session: Visitor):
 @app.post('/api/delete-save')
 def delete_save(slot: Slot, session: Visitor):          # the page asks first
     def action():
-        if not gameservices.delete_save(slot.save_name, location=SAVE_FOLDER):
-            refuse(f"{slot.save_name} couldn't be deleted.")
+        if not db.delete_save(save_owner(), slot.slot):
+            refuse(f'{slot.save_name} is already empty.')
         session.message = f'The save in {slot.save_name} has been deleted'
     return command(session, action)
 
 
 if __name__ == '__main__':
     import uvicorn
+    try:
+        db = database.open_database()
+    except database.DatabaseProblem as problem:
+        sys.exit(f"\nThe server didn't start.\n\n{problem}\n")
     uvicorn.run(app, host='127.0.0.1', port=8000)       # 127.0.0.1 = reachable from this computer only

@@ -10,9 +10,11 @@ ollama
 fastapi
 uvicorn
 httpx2
+sqlalchemy
+psycopg[binary]
 
 # the terminal command following clean install is this:
-# pip install matplotlib numpy pandas ollama pygame scipy pdfplumber openpyxl fastapi uvicorn httpx2
+# pip install matplotlib numpy pandas ollama pygame scipy pdfplumber openpyxl fastapi uvicorn httpx2 sqlalchemy psycopg[binary]
 
 # note the absence of versions - because we can't know which version of Pycharm/Python you're on, we're better off...
 # ...letting pip sort out the versioning
