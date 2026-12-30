@@ -8,7 +8,7 @@
   /* Fixed-width text on black in beveled panels, after the desktop chargen and the Gold Box games.
      To try another font, put its name first in the --font list. */
   :root { --font: Consolas, "Cascadia Mono", "Courier New", monospace;
-          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #33a0ff; --bevel: #8a8a8a; }
+          --black: #000; --text: #c8c8c8; --bright: #fff; --green: #55ff55; --blue: #33a0ff; --orange: #ff9500; --bevel: #8a8a8a; }
   * { box-sizing: border-box; }
   html { scrollbar-gutter: stable; scroll-padding-bottom: 100px; }     /* nothing shifts when a scrollbar appears */
   body { margin: 0; min-height: 100vh; background: var(--black); color: var(--text); font: 16px/1.25 var(--font); }
@@ -16,6 +16,12 @@
      In a shorter window they stick to its bottom edge. */
   main { max-width: 1240px; min-height: 840px; margin: 0 auto; padding: 12px; display: flex; flex-direction: column; }
   main > * { flex: none; }
+  main { position: relative; }
+  /* Sign In, or the profile name: inside the header frame at its right side, in the same place on every screen */
+  #account-button { position: absolute; z-index: 1; top: 22px; right: 26px; white-space: pre; }     /* 12 + 4 + 6 and 12 + 4 + 10 */
+  #account-button.signed-in:not(.selected, :hover) { color: var(--orange); }
+  #account-button.signed-in { font-weight: bold; }
+  #sheet-header, #roll-title, #slots-title, .header { padding-right: 24ch; }     /* room for the longest name */
   footer { margin-top: auto; position: sticky; bottom: 0; background: var(--black); }
   /* Where commands sit just above the navigation bar, messages appear above them, unframed (owner ruling) */
   footer:has(#commands:not([hidden])) #message { border-color: transparent; }
@@ -152,6 +158,10 @@
   .share button { justify-self: start; padding: 0; }
   [inert] { opacity: .6; }                              /* waiting for a sample */
 
+  #account-details { border-color: transparent; }
+  #account-details dt { width: 16ch; flex: none; text-align: right; }
+  #account-details dd { overflow-wrap: anywhere; min-width: 0; }
+
   .slots { display: grid; grid-template-columns: repeat(4, 1fr); }
   .slots button { min-height: 5.5em; border: 4px ridge var(--bevel); padding: 6px 10px; white-space: pre-line; vertical-align: top; }
   .slots button:disabled { color: #8a8a8a; background: var(--black); cursor: default; }
@@ -165,6 +175,7 @@
 
   @media (max-width: 1100px) {
     main { padding: 6px; min-height: 100vh; }           /* stacked screens differ in height: use the window's */
+    #account-button { top: 16px; right: 20px; }
     #sheet-screen { grid-template-columns: 18ch 1fr; grid-template-rows: none;
                     grid-template-areas: "header header" "title title" "scores details" "party party" "settings settings"; }
     #full-top, #bulk-top { grid-template-columns: 1fr; }
@@ -208,6 +219,7 @@
 </head>
 <body>
 <main>
+  <button type="button" id="account-button" data-key="account" aria-keyshortcuts="i" hidden></button>
   <section id="menu-screen" hidden>
     <div id="welcome" class="panel">WELCOME TO NATHAN'S 1E AD&amp;D CHARACTER GENERATOR<p>Which method would you like to use?</p></div>
     <div id="methods"></div>
@@ -237,14 +249,14 @@
     </div>
   </section>
   <section id="full-screen" hidden>
-    <div class="panel">PARTY MAKER</div>
+    <div class="panel header">PARTY MAKER</div>
     <div id="full-top"><div id="full-actions" class="panel"></div><div id="archetypes" class="panel"></div></div>
   </section>
   <section id="expanded-screen" hidden>
-    <div class="panel">PARTY ROSTER</div>
+    <div class="panel header">PARTY ROSTER</div>
   </section>
   <section id="bulk-screen" hidden>
-    <div class="panel">BULK MAKER</div>
+    <div class="panel header">BULK MAKER</div>
     <div id="bulk-top"><div id="bulk-actions" class="panel"></div><div id="bulk-sample" class="panel"></div></div>
     <div id="bulk-report"><div id="bulk-rows" class="panel"></div><div id="bulk-breakdown" class="panel"></div></div>
   </section>
@@ -252,6 +264,10 @@
   <section id="slots-screen" hidden>
     <div id="slots-title" class="panel"></div>
     <div id="slots" class="slots"></div>
+  </section>
+  <section id="account-screen" hidden>
+    <div class="panel header">ACCOUNT</div>
+    <dl id="account-details" class="panel"></dl>
   </section>
   <footer>
     <p id="message" class="panel" role="status"></p>
@@ -264,8 +280,10 @@ const get = id => document.getElementById(id);
 const DASH = '-';
 let state = null;       // the last state the server sent
 let screen = 'menu';    // menu, roll (Methods I-V), sheet, expanded (Party Roster),
-                        // full (Party Maker), bulk (Bulk Maker) or slots (saves)
-let mode = 'normal';    // what the command panel is asking for: normal, name, order, dual-class or confirm
+                        // full (Party Maker), bulk (Bulk Maker), slots (saves) or account
+let mode = 'normal';    // what the command panel is asking for: normal, name, profile, order, dual-class or confirm
+let cameFrom = 'menu';  // the screen that Back returns to from the account screen
+let wanted = null;      // what someone was doing when they were asked to sign in: save, load or delete
 let saves = [];         // the save slots, as last listed by the server
 let slotAction = '';    // what picking a save slot does: save, load or delete
 let question = null;    // in confirm mode: {text, action}
@@ -407,7 +425,12 @@ function dualClass() {                              // a single option applies d
   else setMode('dual-class');
 }
 
-async function openSlots(action) {
+async function openSlots(action) {                  // saves belong to a player, so this asks a guest to sign in
+  if (!state.account) {
+    const purpose = {save: 'Saving', load: 'Loading', delete: 'Deleting'}[action];
+    return confirmFirst(`${purpose} a party needs an account. Sign in with Google?`, () => signIn(action));
+  }
+  if (!state.account.name) return openAccount(action);
   try {
     saves = await request('/api/saves');
     slotAction = action;
@@ -415,6 +438,40 @@ async function openSlots(action) {
   } catch (error) {
     get('message').textContent = error.message;
   }
+}
+
+function signIn(action = null) {                    // leaves for Google's page; the set-up below picks up from here
+  try { sessionStorage.setItem('signing-in', JSON.stringify({from: screen, action})); } catch { /* it returns to the menu */ }
+  location.href = '/sign-in';
+}
+
+function openAccount(action = null) {
+  if (screen !== 'account') cameFrom = screen;
+  wanted = action;
+  show('account');
+  if (!state.account.name) setMode('profile');
+}
+
+function leaveAccount() {                           // and carry on with whatever they were doing
+  const action = wanted;
+  wanted = null;
+  if (cameFrom === 'slots') cameFrom = 'expanded';
+  if (cameFrom === 'roll' && !state.roll) cameFrom = 'menu';
+  if (action && state.account?.name) return openSlots(action);
+  screen = cameFrom;
+  mode = 'normal';
+  draw();
+}
+
+async function chooseProfileName(name) {
+  const first = !state.account.name;
+  if (await send('profile-name', {name}) && first) leaveAccount();
+}
+
+function accountButton() {
+  if (screen === 'account') return;
+  if (state.account) openAccount();
+  else signIn();
 }
 
 function pickSaveSlot(index) {
@@ -439,6 +496,11 @@ function commands() {
   const can = state.can, members = state.party.length;
   if (screen === 'menu' || screen === 'slots') return [];
   if (screen === 'bulk') return [['g', '_GENERATE UNITS', generateBulk, 'bulk-actions']];
+  if (screen === 'account') return [
+    ['n', state.account.name ? 'Change _Name' : 'Choose _Name', () => setMode('profile')],
+    ['o', 'Sign _Out', async () => { if (await send('sign-out')) leaveAccount(); }],
+    ['d', '_Delete Account', () => confirmFirst('Delete your account and every party saved in it? This can\'t be undone.',
+      async () => { if (await send('delete-account')) leaveAccount(); })]];
   if (screen === 'roll') return [
     ['r', '_Reroll', (state.roll.method !== 5 || state.roll.charclass !== null) && (() => send('reroll')), 'roll-actions']];
   if (screen === 'expanded') return [
@@ -740,21 +802,38 @@ function drawSlots() {
   }));
 }
 
+function drawAccount() {
+  fillList(get('account-details'), [['profile name', state.account.name], ['Google account', state.account.email]]);
+}
+
+function drawAccountButton() {                      // the I in Sign In is the hotkey, and keeps working once it's a name
+  const button = get('account-button'), {account} = state;
+  button.hidden = false;
+  button.inert = working !== null;
+  button.classList.toggle('selected', screen === 'account');
+  button.classList.toggle('signed-in', account !== null);
+  button.replaceChildren(...(account ? [account.name ?? 'CHOOSE A NAME'] : ['S', element('u', {textContent: 'I'}), 'GN IN']));
+  button.title = account ? 'Account (I)' : 'Sign in with Google';
+}
+
 function drawCommands() {
   for (const id of ['full-actions', 'roll-actions', 'bulk-actions']) {
     get(id).replaceChildren(...commands().filter(([, , , panel]) => panel === id).map(commandButton));
   }
   const bar = get('commands');
-  bar.hidden = !['sheet', 'expanded', 'slots'].includes(screen);
+  bar.hidden = !['sheet', 'expanded', 'slots', 'account'].includes(screen);
   if (mode === 'normal') bar.style.minHeight = '';
   else if (!bar.classList.contains('asking')) bar.style.minHeight = `${bar.offsetHeight}px`;     // a question keeps the panel's height
   bar.classList.toggle('asking', mode !== 'normal');
   const cancel = element('button', {type: 'button', className: 'command', textContent: 'Cancel (Esc)', onclick: () => setMode('normal')});
-  if (mode === 'name') {
-    const input = element('input', {type: 'text', id: 'name', maxLength: 40, value: state.sheet.name, autocomplete: 'off'});
-    const accept = () => input.value.trim() ? send('rename', {name: input.value}) : setMode('normal');     // blank cancels
+  if (mode === 'name' || mode === 'profile') {
+    const [label, longest, current, rename] = mode === 'name'
+      ? ['Enter character name:', 40, state.sheet.name, name => send('rename', {name})]
+      : ['Choose a profile name:', 20, state.account.name ?? '', chooseProfileName];
+    const input = element('input', {type: 'text', id: 'name', maxLength: longest, value: current, autocomplete: 'off'});
+    const accept = () => input.value.trim() ? rename(input.value) : setMode('normal');     // blank cancels
     input.addEventListener('keydown', event => { if (event.key === 'Enter') accept(); });
-    bar.replaceChildren(element('label', {htmlFor: 'name', textContent: 'Enter character name:'}), input,
+    bar.replaceChildren(element('label', {htmlFor: 'name', textContent: label}), input,
       element('button', {type: 'button', className: 'command', textContent: 'Accept (Enter)', onclick: accept}), cancel);
     input.focus();
     input.select();
@@ -769,15 +848,21 @@ function drawCommands() {
     const answer = (label, action) => commandButton([label[1].toLowerCase(), label, action]);
     bar.replaceChildren(question.text, answer('_Yes', question.action), answer('_No', () => setMode('normal')));
   } else {
-    const back = element('button', {type: 'button', className: 'command', textContent: 'Back (Esc)', onclick: () => show('expanded')});
-    bar.replaceChildren(...(screen === 'slots' ? [back] : commands().filter(([, , , kind]) => !kind || kind === 'view').map(commandButton)));
+    const back = element('button', {type: 'button', className: 'command', textContent: 'Back (Esc)',
+      onclick: screen === 'account' ? leaveAccount : () => show('expanded')});
+    const extra = screen === 'account' ? [back] : [];
+    bar.replaceChildren(...(screen === 'slots' ? [back] : commands().filter(([, , , kind]) => !kind || kind === 'view').map(commandButton)), ...extra);
   }
 }
 
 function draw() {
+  if (screen === 'account' && !state.account) {     // signed out, here or in another tab
+    screen = cameFrom === 'account' ? 'menu' : cameFrom;
+    mode = 'normal';
+  }
   const focused = document.activeElement?.dataset?.key;     // redrawing replaces the buttons, so put focus back
   const setting = screen === 'bulk' && document.activeElement?.closest('#settings') ? document.activeElement : null;
-  for (const name of ['menu', 'roll', 'sheet', 'expanded', 'full', 'bulk', 'slots']) get(name + '-screen').hidden = screen !== name;
+  for (const name of ['menu', 'roll', 'sheet', 'expanded', 'full', 'bulk', 'slots', 'account']) get(name + '-screen').hidden = screen !== name;
   get('roster').hidden = screen !== 'expanded' && screen !== 'full';
   if (screen === 'roll') get('dice').after(get('settings'));      // three screens share one settings panel
   else get({full: 'full-top', bulk: 'bulk-top'}[screen] ?? 'sheet-screen').prepend(get('settings'));
@@ -798,6 +883,8 @@ function draw() {
   if (screen === 'full') drawArchetypes();
   if (screen === 'bulk') drawBulk();
   if (screen === 'slots') drawSlots();
+  if (screen === 'account') drawAccount();
+  drawAccountButton();
   get('level').value = state.settings.level;
   get('gender').value = state.settings.gender;
   get('min-level').value = state.settings.min_level;
@@ -811,7 +898,7 @@ function draw() {
   drawCommands();
   drawNavigation();
   const leftTab = focused?.startsWith('screen ') && focused !== `screen ${screen}`;       // a hotkey went elsewhere
-  if (focused && !leftTab && mode !== 'name' && mode !== 'dual-class') focusOn(focused);
+  if (focused && !leftTab && !['name', 'profile', 'dual-class'].includes(mode)) focusOn(focused);
   setting?.focus();
 }
 
@@ -830,7 +917,7 @@ document.addEventListener('click', event => {
 document.addEventListener('keydown', event => {
   if (!state || working || event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === 'Escape' && mode !== 'normal') return setMode('normal');
-  if (event.target.type === 'text' || mode === 'name') return;
+  if (event.target.type === 'text' || mode === 'name' || mode === 'profile') return;
   if (mode === 'confirm') {
     if (event.key.toLowerCase() === 'y') question.action();
     if (event.key.toLowerCase() === 'n') setMode('normal');
@@ -842,9 +929,11 @@ document.addEventListener('keydown', event => {
   if (mode !== 'normal') return;
   if (event.key === 'Escape') {
     if (screen === 'menu' || screen === 'sheet') return;
+    if (screen === 'account') return leaveAccount();
     return show(screen === 'slots' ? 'expanded' : screen === 'roll' || screen === 'bulk' ? 'menu' : state.roll ? 'roll' : 'sheet');
   }
   const pressed = event.key.toLowerCase();
+  if (pressed === 'i') return accountButton();
   const match = commands().find(([key]) => key === pressed)
     ?? SCREENS.filter(([key, , target]) => key === pressed && target !== screen).map(([key, label, target]) => [key, label, () => show(target)])[0];
   if (match?.[2]) {
@@ -853,6 +942,7 @@ document.addEventListener('keydown', event => {
   }
 });
 
+get('account-button').addEventListener('click', accountButton);
 get('level').addEventListener('change', event => send('settings', {level: Number(event.target.value)}));
 get('gender').addEventListener('change', event => send('settings', {gender: event.target.value}));
 get('min-level').addEventListener('change', event => send('settings', {min_level: Number(event.target.value)}));
@@ -880,7 +970,29 @@ get('dual-class').addEventListener('change', event => send('settings', {dual_cla
     try { last = sessionStorage.getItem('screen'); } catch { /* storage is off */ }
     if (last === 'slots') last = 'expanded';
     if (last === 'roll' && !state.roll) last = 'menu';
-    show(last ?? 'menu');
+    if (last === 'account' && !state.account) last = 'menu';
+    const signedIn = new URLSearchParams(location.search).get('sign-in');       // back from Google: done, cancelled or failed
+    if (!signedIn) {
+      if (last === 'account') openAccount();
+      else show(last ?? 'menu');
+      return;
+    }
+    history.replaceState(null, '', '/');            // so a refresh doesn't do this again
+    let before = null;
+    try {
+      before = JSON.parse(sessionStorage.getItem('signing-in'));
+      sessionStorage.removeItem('signing-in');
+    } catch { /* storage is off */ }
+    if (before?.from === 'roll' && !state.roll) before.from = 'menu';
+    show(before?.from ?? last ?? 'menu');
+    if (state.account) {
+      if (!state.account.name) openAccount(before?.action);
+      else if (before?.action) openSlots(before.action);
+      return;
+    }
+    state.message = signedIn === 'cancelled' ? 'Sign-in was cancelled'
+      : "Signing in didn't work. Please try again. The details are in PyCharm's Run window.";
+    draw();
   } catch (error) {
     get('message').textContent = error.message;
   }

@@ -1,7 +1,7 @@
 """The web version's database: players, how they sign in, and their saved parties.
 
 It runs on PostgreSQL.  webapp.py opens it when it starts, with the password in a file named .env in the project
-folder, which holds this one line and is never committed:
+folder, which is never committed.  This line holds it (signin.py describes the others):
 
 DATABASE_PASSWORD=your password
 
@@ -9,9 +9,11 @@ There are no game rules here.  A saved party is the dictionary Party.to_dict() m
 in the desktop app's save files.
 """
 
+import hashlib
 import json
 import os
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from functools import partial
 
 import sqlalchemy as sa
@@ -19,6 +21,7 @@ from starlette.config import Config
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
 DATABASE_NAME = 'chargen'
+LOGIN_LIFETIME = timedelta(days=30)                     # how long a browser stays signed in
 
 tables = sa.MetaData()
 
@@ -37,6 +40,12 @@ sign_ins = sa.Table(                                    # a table of its own, so
     sa.Column('player_id', sa.ForeignKey('players.id', ondelete='CASCADE'), nullable=False, index=True),
     sa.Column('email', sa.String(320)))
 
+logins = sa.Table(                                      # one for each browser that is signed in
+    'logins', tables,
+    sa.Column('token_hash', sa.String(64), primary_key=True),       # the token itself is only in the browser's cookie
+    sa.Column('player_id', sa.ForeignKey('players.id', ondelete='CASCADE'), nullable=False, index=True),
+    sa.Column('expires', sa.DateTime, nullable=False))
+
 saves = sa.Table(
     'saves', tables,
     sa.Column('player_id', sa.ForeignKey('players.id', ondelete='CASCADE'), primary_key=True),
@@ -53,6 +62,10 @@ def utc_now():                                          # every time is stored a
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def token_hash(token):                                  # a stolen copy of the database can't be used to sign in
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def make_engine(url, **options):
     return sa.create_engine(url, json_serializer=partial(json.dumps, allow_nan=False), **options)
 
@@ -62,15 +75,58 @@ class Database:
         self.engine = engine
         tables.create_all(engine)                       # only makes the ones that are missing
 
-    def player_for(self, provider, provider_id):
+    def player_for(self, provider, provider_id, email=None):
         """The ID of the player who signs in this way.  A new sign-in gets a new player."""
+        this_one = sign_ins.c.provider == provider, sign_ins.c.provider_id == provider_id
         with self.engine.begin() as db:
-            player_id = db.scalar(sa.select(sign_ins.c.player_id).where(
-                sign_ins.c.provider == provider, sign_ins.c.provider_id == provider_id))
+            player_id = db.scalar(sa.select(sign_ins.c.player_id).where(*this_one))
             if player_id is None:
                 player_id = db.execute(players.insert().values(settings={}, created=utc_now())).inserted_primary_key[0]
-                db.execute(sign_ins.insert().values(provider=provider, provider_id=provider_id, player_id=player_id))
+                db.execute(sign_ins.insert().values(provider=provider, provider_id=provider_id, player_id=player_id,
+                                                    email=email))
+            else:
+                db.execute(sign_ins.update().where(*this_one).values(email=email))      # people do change addresses
             return player_id
+
+    def start_login(self, player_id):
+        """Sign a browser in.  Returns the token for its cookie."""
+        token = secrets.token_urlsafe(32)
+        with self.engine.begin() as db:
+            db.execute(logins.delete().where(logins.c.expires <= utc_now()))
+            db.execute(logins.insert().values(token_hash=token_hash(token), player_id=player_id,
+                                              expires=utc_now() + LOGIN_LIFETIME))
+        return token
+
+    def find_login(self, token):
+        """The player signed in with this token: {id, name, email, settings, expires}, or None."""
+        query = sa.select(players.c.id, players.c.profile_name.label('name'), players.c.settings, sign_ins.c.email,
+                          logins.c.expires).select_from(logins.join(players).outerjoin(
+                              sign_ins, sign_ins.c.player_id == players.c.id)).where(
+                                  logins.c.token_hash == token_hash(token), logins.c.expires > utc_now())
+        with self.engine.connect() as db:
+            row = db.execute(query).mappings().first()
+            return dict(row) if row else None
+
+    def end_login(self, token):
+        with self.engine.begin() as db:
+            db.execute(logins.delete().where(logins.c.token_hash == token_hash(token)))
+
+    def rename_player(self, player_id, name):           # False if someone else has the name, whatever its capitals
+        try:
+            with self.engine.begin() as db:
+                db.execute(players.update().where(players.c.id == player_id).values(
+                    profile_name=name, name_key=name.casefold()))
+            return True
+        except sa.exc.IntegrityError:
+            return False
+
+    def save_settings(self, player_id, settings):
+        with self.engine.begin() as db:
+            db.execute(players.update().where(players.c.id == player_id).values(settings=settings))
+
+    def delete_player(self, player_id):                 # their sign-ins, logins and saves go too
+        with self.engine.begin() as db:
+            db.execute(players.delete().where(players.c.id == player_id))
 
     def list_saves(self, player_id):
         """{slot number: when it was saved, in this computer's time zone}, for the slots in use."""

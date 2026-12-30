@@ -3275,7 +3275,7 @@ class TestDomainHeadlessness(unittest.TestCase):
         'heightweight.py', 'party.py', 'psionics.py', 'mobstatblock.py',
         'mob_statblock_converter.py', 'charalign.py',
         'generationconfig.py', 'gameservices.py', 'bulkanalysis.py', 'webapp.py',
-        'database.py',
+        'database.py', 'signin.py',
     ]
 
     def test_no_domain_module_imports_tkinter(self):
@@ -3686,6 +3686,56 @@ class TestDatabase(unittest.TestCase):
             for table in (database.sign_ins, database.saves):
                 self.assertEqual(db.scalars(sqlalchemy.select(table.c.player_id)).all(), [bob])
 
+    def test_login_lasts_thirty_days(self):
+        import database
+        from datetime import timedelta
+        ann = self.database.player_for('google', 'ann', 'ann@example.com')
+        token = self.database.start_login(ann)
+        player = self.database.find_login(token)
+        self.assertEqual((player['id'], player['name'], player['email'], player['settings']),
+                         (ann, None, 'ann@example.com', {}))
+        self.assertIsNone(self.database.find_login(token + 'x'))
+        now = database.utc_now()
+        for days, signed_in in ((29, True), (31, False)):
+            with mock.patch.object(database, 'utc_now', return_value=now + timedelta(days=days)):
+                self.assertEqual(self.database.find_login(token) is not None, signed_in)
+
+    def test_token_itself_is_not_stored(self):
+        import database
+        import sqlalchemy
+        token = self.database.start_login(self.database.player_for('google', 'ann'))
+        with self.database.engine.connect() as db:
+            stored = db.scalars(sqlalchemy.select(database.logins.c.token_hash)).all()
+        self.assertEqual(len(stored), 1)
+        self.assertNotIn(token, stored)
+
+    def test_profile_names_are_unique_whatever_the_capitals(self):
+        ann, bob = (self.database.player_for('google', name) for name in ('ann', 'bob'))
+        self.assertTrue(self.database.rename_player(ann, 'Mordred'))
+        self.assertFalse(self.database.rename_player(bob, 'MORDRED'))
+        self.assertTrue(self.database.rename_player(ann, 'mordred'))        # her own name, respelled
+        self.assertTrue(self.database.rename_player(ann, 'Morgan'))
+        self.assertTrue(self.database.rename_player(bob, 'Mordred'))        # free again
+
+    def test_profile_name_rules(self):
+        import signin
+        self.assertEqual(signin.tidy_name('  Sir   Kay '), 'Sir Kay')
+        self.assertEqual(signin.tidy_name('\uff22ob'), 'Bob')            # a full-width B
+        for bad in ('', '   ', 'x' * 21, 'a\u200bb', 'a\x00b', '\ufdfa' * 5):
+            with self.assertRaises(ValueError):
+                signin.tidy_name(bad)
+
+    def test_missing_google_values_are_explained(self):
+        import signin
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ):
+            for name in ('GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'):
+                os.environ.pop(name, None)
+            path = os.path.join(folder, '.env')
+            with open(path, 'w') as fh:
+                fh.write('GOOGLE_CLIENT_ID=abc\n')
+            with self.assertRaisesRegex(signin.SignInProblem, '^GOOGLE_CLIENT_SECRET can'):
+                signin.google_client(path)
+
     def test_missing_password_is_explained(self):
         import database
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ):
@@ -3721,7 +3771,21 @@ class TestWebApp(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.client = TestClient(webapp.app)
         self.session = webapp.Session()                 # a fresh party for every test, already open in self.client
-        self.client.cookies.set(webapp.SESSION_COOKIE, self.sessions.add(self.session))
+        self.client.cookies.set(webapp.SESSION_COOKIE, self.sessions.add(self.session), domain='testserver.local')
+        self.google = mock.Mock()                       # never the real Google
+        patcher = mock.patch.object(webapp, 'google', self.google)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sign_in(self, client=None, person='ann', name=None):        # what happens once Google has said who it is
+        client = client or self.client
+        self.google.authorize_access_token = mock.AsyncMock(
+            return_value={'userinfo': {'sub': person, 'email': f'{person}@example.com', 'name': 'Real Name'}})
+        reply = client.get('/auth/google', follow_redirects=False)
+        self.assertEqual((reply.status_code, reply.headers['location']), (303, '/?sign-in=done'))
+        if name:
+            self.assertEqual(client.post('/api/profile-name', json={'name': name}).status_code, 200)
+        return client.get('/api/state').json()
 
     def new_visitor(self):                              # another browser, with no cookie yet
         from fastapi.testclient import TestClient
@@ -3798,7 +3862,7 @@ class TestWebApp(unittest.TestCase):
 
     def test_page_and_dropdowns_start_no_session(self):
         other = self.new_visitor()
-        for address in ('/', '/api/options', '/api/saves'):
+        for address in ('/', '/api/options'):
             self.assertEqual(other.get(address).status_code, 200)
         self.assertEqual(len(self.sessions), 1)
 
@@ -3861,6 +3925,7 @@ class TestWebApp(unittest.TestCase):
 
     def test_command_for_a_lost_session_is_refused_until_a_refresh(self):
         """After a server restart, an open page still shows the old party: a command mustn't hit a new one."""
+        self.sign_in(name='Ann')
         self.fill_party('Ann')
         with mock.patch.object(self.webapp, 'sessions', self.webapp.Sessions()):
             reply = self.send('save-party', expect=409, slot=1)
@@ -3883,6 +3948,120 @@ class TestWebApp(unittest.TestCase):
         cookie = self.new_visitor().get('/api/state').headers['set-cookie'].lower()
         self.assertIn('httponly', cookie)
         self.assertIn('samesite=lax', cookie)
+
+    # ---------------------------------------------------------- signing in
+
+    def test_guests_can_do_everything_but_save(self):
+        self.fill_party('Ann')
+        self.assertIsNone(self.client.get('/api/state').json()['account'])
+        for command in ('save-party', 'load-party', 'delete-save'):
+            self.assertIn('Sign in', self.send(command, expect=409, slot=1)['detail'])
+        self.assertEqual(self.client.get('/api/saves').status_code, 409)
+        self.send('profile-name', expect=409, name='Ann')
+        self.send('delete-account', expect=409)
+
+    def test_party_survives_signing_in(self):
+        self.fill_party('Ann', 'Bob')
+        before = self.client.get('/api/state').json()
+        old_id = self.client.cookies[self.webapp.SESSION_COOKIE]
+        after = self.sign_in()
+        self.assertEqual(after['account'], {'name': None, 'email': 'ann@example.com'})     # and not her real name
+        self.assertEqual((after['party'], after['sheet']), (before['party'], before['sheet']))
+        self.assertIn('profile name', self.send('save-party', expect=409, slot=1)['detail'])
+        self.assertEqual(self.send('profile-name', name=' Queen  Ann ')['account']['name'], 'Queen Ann')
+        self.send('save-party', slot=1)
+        self.assertNotEqual(self.client.cookies[self.webapp.SESSION_COOKIE], old_id)        # a new ID at sign-in
+        self.assertIsNone(self.sessions.find(old_id))
+
+    def test_names_are_checked(self):
+        self.sign_in(name='Ann')
+        other = self.new_visitor()
+        self.sign_in(other, 'bob')
+        reply = other.post('/api/profile-name', json={'name': 'ANN'})
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn('taken', reply.json()['detail'])
+        self.assertEqual(other.post('/api/profile-name', json={'name': 'x' * 21}).status_code, 409)
+
+    def test_players_cannot_see_each_others_saves(self):
+        self.sign_in(name='Ann')
+        self.fill_party('Ann')
+        self.send('save-party', slot=1)
+        other = self.new_visitor()
+        self.sign_in(other, 'bob', name='Bob')
+        self.assertEqual([s['saved'] for s in other.get('/api/saves').json()], [None] * 8)
+        self.assertEqual(other.post('/api/load-party', json={'slot': 1}).status_code, 409)
+        self.assertEqual(other.post('/api/delete-save', json={'slot': 1}).status_code, 409)
+        self.send('load-party', slot=1)
+
+    def test_still_signed_in_after_a_restart(self):
+        self.sign_in(name='Ann')
+        self.send('settings', level=9, oa_blend='100%', min_level=3, max_level=7)
+        self.send('settings', bulk_race='Hengeyokai: Fox', samplesize=250)
+        settings, bulk = (self.client.get('/api/state').json()[key] for key in ('settings', 'bulk'))
+        with mock.patch.object(self.webapp, 'sessions', self.webapp.Sessions()):
+            state = self.client.get('/api/state').json()
+        self.assertEqual((state['account']['name'], state['settings'], state['message']), ('Ann', settings, ''))
+        self.assertEqual((state['bulk']['race'], state['bulk']['samplesize']), (bulk['race'], 250))
+
+    def test_settings_follow_the_player(self):
+        self.send('settings', level=9)
+        self.assertEqual(self.sign_in(name='Ann')['settings']['level'], 9)      # the first time, it keeps the screen's
+        other = self.new_visitor()
+        other.post('/api/settings', json={'level': 2, 'bulk_charclass': 'Samurai'})
+        state = self.sign_in(other)
+        self.assertEqual((state['settings']['level'], state['bulk']['charclass']), (9, 'ANY'))
+
+    def test_stale_settings_are_survived(self):
+        ann = self.database.player_for('google', 'ann')
+        self.database.save_settings(ann, {'level': 99, 'oa_blend': '3%'})
+        self.assertEqual(self.sign_in()['settings']['level'], 1)
+
+    def test_sign_out_keeps_the_party(self):
+        self.sign_in(name='Ann')
+        self.fill_party('Ann')
+        login = self.client.cookies[self.webapp.LOGIN_COOKIE]
+        state = self.send('sign-out')
+        self.assertEqual((state['account'], len(state['party'])), (None, 1))
+        self.assertNotIn(self.webapp.LOGIN_COOKIE, self.client.cookies)
+        self.assertIsNone(self.database.find_login(login))
+        self.send('save-party', expect=409, slot=1)
+
+    def test_delete_account(self):
+        import database
+        import sqlalchemy
+        self.sign_in(name='Ann')
+        self.fill_party('Ann')
+        self.send('save-party', slot=1)
+        other = self.new_visitor()                      # her phone, say
+        self.sign_in(other)
+        state = self.send('delete-account')
+        self.assertEqual((state['account'], state['unsaved']), (None, True))
+        self.assertIsNone(other.get('/api/state').json()['account'])
+        with self.database.engine.connect() as db:
+            for table in database.tables.sorted_tables:
+                self.assertEqual(db.scalar(sqlalchemy.select(sqlalchemy.func.count()).select_from(table)), 0, table.name)
+
+    def test_sign_in_ends_while_the_page_is_open(self):
+        import database
+        from datetime import timedelta
+        self.sign_in(name='Ann')
+        with mock.patch.object(database, 'utc_now', return_value=database.utc_now() + timedelta(days=31)):
+            self.assertIsNone(self.client.get('/api/state').json()['account'])
+
+    def test_failed_and_cancelled_sign_ins(self):
+        self.google.authorize_access_token = mock.AsyncMock(side_effect=ValueError('not from Google'))
+        for query, result in (('', 'failed'), ('?error=access_denied', 'cancelled')):
+            reply = self.client.get('/auth/google' + query, follow_redirects=False)
+            self.assertEqual(reply.headers['location'], f'/?sign-in={result}')
+            self.assertNotIn(self.webapp.LOGIN_COOKIE, self.client.cookies)
+        self.google.authorize_redirect = mock.AsyncMock(side_effect=OSError('no internet'))
+        self.assertEqual(self.client.get('/sign-in', follow_redirects=False).headers['location'], '/?sign-in=failed')
+
+    def test_google_gets_the_registered_address(self):
+        from fastapi.responses import RedirectResponse
+        self.google.authorize_redirect = mock.AsyncMock(return_value=RedirectResponse('https://accounts.google.com/'))
+        self.client.get('http://localhost:8000/sign-in', follow_redirects=False)
+        self.assertEqual(str(self.google.authorize_redirect.call_args.args[1]), 'http://localhost:8000/auth/google')
 
     # ------------------------------------------------------------ the sheet
 
@@ -4086,6 +4265,7 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(values, sorted(values, reverse=True))
 
     def test_save_load_delete(self):
+        self.sign_in(name='Ann')
         self.fill_party('Ann', 'Bob')
         self.assertTrue(self.send('drain-level')['unsaved'])
         self.assertFalse(self.send('save-party', slot=2)['unsaved'])
@@ -4103,12 +4283,14 @@ class TestWebApp(unittest.TestCase):
         self.send('save-party', expect=422, slot=9)
 
     def test_save_needs_a_party(self):
+        self.sign_in(name='Ann')
         self.send('save-party', expect=409, slot=1)
 
     def test_unreadable_save_leaves_party_alone(self):
         from party import Party
+        self.sign_in(name='Ann')
         self.fill_party('Ann')
-        owner = self.webapp.save_owner()
+        owner = self.database.player_for('google', 'ann')
         self.database.save_party(owner, 1, 'not a save')
         other = Party()
         other.add_member(make_fighter(level=2))
@@ -4121,18 +4303,23 @@ class TestWebApp(unittest.TestCase):
             self.assertEqual([m['name'] for m in state['party']], ['Ann'])
 
     def test_saves_outlive_the_session(self):
+        self.sign_in(name='Ann')
         self.fill_party('Ann', 'Bob')
         self.send('save-party', slot=3)
-        other = self.new_visitor()                      # shared by everyone until people can sign in
+        other = self.new_visitor()                      # the same player on another computer
+        self.sign_in(other)
         party = other.post('/api/load-party', json={'slot': 3}).json()['party']
         self.assertEqual([m['name'] for m in party], ['Ann', 'Bob'])
 
     def test_failed_database_changes_nothing(self):
         from sqlalchemy.exc import OperationalError
+        self.sign_in(name='Ann')
         self.fill_party('Ann')
         self.send('drain-level')
         failure = OperationalError('SELECT', {}, Exception('no connection'))
-        with mock.patch.object(self.database, 'player_for', side_effect=failure):
+        with mock.patch.object(self.database, 'save_party', side_effect=failure), \
+                mock.patch.object(self.database, 'load_party', side_effect=failure), \
+                mock.patch.object(self.database, 'list_saves', side_effect=failure):
             self.assertIn('database', self.send('save-party', expect=503, slot=1)['detail'])
             self.send('load-party', expect=503, slot=1)
             self.assertEqual(self.client.get('/api/saves').status_code, 503)

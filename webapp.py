@@ -8,8 +8,10 @@ app uses, and every reply is the whole screen (Session.state), which webpage.htm
 
 Each browser gets a Session of its own, held in memory and found again by a cookie (see Sessions).  It is
 lost when the server stops, or after a day without use, unless the party is saved.  Saves go in a PostgreSQL
-database (see database.py), not the desktop app's "party" folder.  Until players can sign in, everyone shares
-the eight save slots.
+database (see database.py), not the desktop app's "party" folder.
+
+Only saving, loading and deleting need an account.  Signing in (see signin.py) attaches a player to the session,
+and a second cookie keeps that browser signed in for 30 days, even when its session is lost.
 """
 
 import os
@@ -20,9 +22,11 @@ import time
 from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.middleware.sessions import SessionMiddleware
 
 import attributes
 import bulkanalysis
@@ -31,6 +35,7 @@ import datalocus
 import gameservices
 import psionics
 import selectclass
+import signin
 from character import CharacterEventType
 from gameevents import EventBus
 from generationconfig import (DEFAULT_OA_LABEL, GENDER_OPTIONS, LEVEL_OPTIONS, OA_BLEND_OPTIONS, SAMPLESIZE_OPTIONS,
@@ -42,6 +47,7 @@ PAGE_PATH = os.path.join(PROJECT_FOLDER, 'webpage.html')
 SAVE_SLOTS = 8
 ATTRIBUTES = ('Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com')
 SESSION_COOKIE = 'chargen_session'
+LOGIN_COOKIE = 'chargen_login'
 SESSION_LIFETIME = 24 * 60 * 60                         # seconds without use before a session is dropped
 COOKIE_LIFETIME = 30 * 24 * 60 * 60                     # longer, so a page left open can be told its session is gone
 MAX_SESSIONS = 500                                      # past this, the one unused for longest is dropped
@@ -184,6 +190,7 @@ class Session:
         self.party = Party(event_bus=self.event_bus)
         self.config = GenerationConfig()
         self.message = ''
+        self.player = None                              # who is signed in, as Database.find_login() describes them
         self.unsaved = False                            # True once a party member changes after a save or load
         self._subscribe()
         self.selected = None
@@ -280,6 +287,65 @@ class Session:
         self.unsaved = False
         self.message = f'{name} has been loaded'
 
+    def sign_in(self, player):
+        """Attach a player and bring back their settings.  The party stays as it is, so it can be saved."""
+        self.player = player
+        if not player['settings']:                      # their first time: keep what's on the screen
+            self.store_settings()
+            return
+        self.config.set_bulk_race('ANY')                # so these can't rule out the player's own choices
+        self.config.set_bulk_charclass('ANY')
+        try:
+            self.apply_settings(Settings(**player['settings']))
+        except (ValidationError, HTTPException) as problem:     # a choice that no longer exists: keep the rest
+            print(f"Some of player {player['id']}'s settings couldn't be used: {problem!r}")
+        self.message = ''
+
+    def signed_in_player(self):                         # None for a guest, or once the 30 days are up
+        if self.player and self.player['expires'] <= database.utc_now():
+            self.player = None
+        return self.player
+
+    def apply_settings(self, settings):
+        config = self.config
+        if settings.oa_blend is not None:               # first, because it narrows the bulk race and class
+            self.set_oa_blend(settings.oa_blend)
+        if settings.bulk_race is not None:              # race and class also narrow each other
+            if settings.bulk_race not in bulkanalysis.filter_choices(
+                    charclass=config.bulk_charclass, oa_frequency=config.oa_frequency)[0]:
+                refuse(f"{settings.bulk_race} isn't a race you can choose here.")
+            config.set_bulk_race(settings.bulk_race)
+        if settings.bulk_charclass is not None:
+            if settings.bulk_charclass not in bulkanalysis.filter_choices(
+                    race=config.bulk_race, oa_frequency=config.oa_frequency)[1]:
+                refuse(f"{settings.bulk_charclass} isn't a class you can choose here.")
+            config.set_bulk_charclass(settings.bulk_charclass)
+        if settings.bulk_gender is not None:
+            config.set_bulk_gender(settings.bulk_gender)
+        if settings.samplesize is not None:
+            config.set_samplesize(settings.samplesize)
+        if settings.level is not None:
+            config.set_level(settings.level)
+        if settings.dual_class is not None:
+            config.dual_class_enabled = settings.dual_class
+        if settings.gender is not None:
+            config.gender = settings.gender
+        if settings.min_level is not None:              # GenerationConfig keeps min <= max
+            config.set_min_level(settings.min_level)
+        if settings.max_level is not None:
+            config.set_max_level(settings.max_level)
+
+    def store_settings(self):                           # a failure here isn't worth stopping anyone for
+        config = self.config
+        try:
+            db.save_settings(self.player['id'], {
+                'level': config.level, 'oa_blend': config.oa_blend_label, 'dual_class': config.dual_class_enabled,
+                'gender': config.gender, 'min_level': config.min_level, 'max_level': config.max_level,
+                'bulk_race': config.bulk_race, 'bulk_charclass': config.bulk_charclass,
+                'bulk_gender': config.bulk_gender, 'samplesize': config.samplesize})
+        except SQLAlchemyError as error:
+            print(f"Player {self.player['id']}'s settings couldn't be stored: {error!r}")
+
     def dual_class_options(self):
         return self.selected.interactive_dual_class_options() if is_classed(self.selected) else []
 
@@ -319,6 +385,8 @@ class Session:
             },
             'dual_class_options': self.dual_class_options(),
             'bulk': self.bulk_state(),
+            # None for a guest.  The name is None until they choose one.
+            'account': {key: self.player[key] for key in ('name', 'email')} if self.signed_in_player() else None,
         }
 
 
@@ -345,6 +413,17 @@ class Sessions:
         self._sessions[session_id] = (session, time.monotonic())        # now the most recently used
         return session
 
+    def renew_id(self, session):
+        """Give a session a new ID.  Done at sign-in, so an ID someone else planted or saw earlier is no use."""
+        for session_id, (known, _) in list(self._sessions.items()):
+            if known is session:
+                del self._sessions[session_id]
+        return self.add(session)
+
+    def of_player(self, player_id):                     # every browser this player is signed in on
+        return [session for session, _ in self._sessions.values()
+                if session.player and session.player['id'] == player_id]
+
     def _drop_unused(self):
         oldest_allowed = time.monotonic() - SESSION_LIFETIME
         while self._sessions:
@@ -356,7 +435,12 @@ class Sessions:
 
 sessions = Sessions()
 db = None                                               # the Database, opened when the server starts
-app = FastAPI(title="1E AD&D Character Generator")
+google = None                                           # what talks to Google, likewise
+app = FastAPI(title="1e Character Generator")
+# A third cookie, for the minute or so someone spends on Google's page: Authlib uses it to check that the person who
+# comes back is the one who left.  Its key is new each time the server starts, which only undoes unfinished sign-ins.
+app.add_middleware(SessionMiddleware, secret_key=secrets.token_hex(32), session_cookie='chargen_signing_in',
+                   max_age=15 * 60, same_site='lax')
 
 
 def refuse(reason):                                     # the command isn't available right now
@@ -370,8 +454,18 @@ def database_failed(request, error):                    # any command that needs
         'detail': "The database isn't working, so nothing was changed. The details are in PyCharm's Run window."})
 
 
-def save_owner():                                       # one stand-in player for everyone, until people can sign in
-    return db.player_for('local', 'everyone')
+def save_owner(session):                                # whose saves to use
+    player = session.signed_in_player()
+    if player is None:
+        refuse('Sign in to save, load or delete a party.')
+    if not player['name']:
+        refuse('Choose a profile name first.')
+    return player['id']
+
+
+def set_cookie(request, response, name, value, lifetime):       # out of reach of scripts and of other sites
+    response.set_cookie(name, value, max_age=lifetime, httponly=True, samesite='lax',
+                        secure=request.url.scheme == 'https')
 
 
 def open_session(request, response, replace_lost):
@@ -384,9 +478,13 @@ def open_session(request, response, replace_lost):
                 refuse('Your session has ended, so the party on this page is no longer on the server. '
                        'Refresh the page to start a new one.')
             session = Session()
+            login = request.cookies.get(LOGIN_COOKIE)
+            player = db.find_login(login) if login else None
+            if player:                                  # still signed in from before
+                session.sign_in(player)
+                session.new_character()                 # with their settings
             session_id = sessions.add(session)
-    response.set_cookie(SESSION_COOKIE, session_id, max_age=COOKIE_LIFETIME, httponly=True, samesite='lax',
-                        secure=request.url.scheme == 'https')
+    set_cookie(request, response, SESSION_COOKIE, session_id, COOKIE_LIFETIME)
     return session
 
 
@@ -480,6 +578,10 @@ class NewName(BaseModel):
     name: str = Field(max_length=40)
 
 
+class ProfileName(BaseModel):                           # signin.tidy_name() has the rules; this only stops floods
+    name: str = Field(max_length=200)
+
+
 class Adjustment(BaseModel):
     attribute: Literal[ATTRIBUTES]
     adjustment: Literal[-1, 1]
@@ -514,33 +616,9 @@ def state(session: Annotated[Session, Depends(session_for_page)]):
 @app.post('/api/settings')
 def change_settings(settings: Settings, session: Visitor):
     def action():
-        config = session.config
-        if settings.oa_blend is not None:               # first, because it narrows the bulk race and class
-            session.set_oa_blend(settings.oa_blend)
-        if settings.bulk_race is not None:              # race and class also narrow each other
-            if settings.bulk_race not in bulkanalysis.filter_choices(
-                    charclass=config.bulk_charclass, oa_frequency=config.oa_frequency)[0]:
-                refuse(f"{settings.bulk_race} isn't a race you can choose here.")
-            config.set_bulk_race(settings.bulk_race)
-        if settings.bulk_charclass is not None:
-            if settings.bulk_charclass not in bulkanalysis.filter_choices(
-                    race=config.bulk_race, oa_frequency=config.oa_frequency)[1]:
-                refuse(f"{settings.bulk_charclass} isn't a class you can choose here.")
-            config.set_bulk_charclass(settings.bulk_charclass)
-        if settings.bulk_gender is not None:
-            config.set_bulk_gender(settings.bulk_gender)
-        if settings.samplesize is not None:
-            config.set_samplesize(settings.samplesize)
-        if settings.level is not None:
-            session.config.set_level(settings.level)
-        if settings.dual_class is not None:
-            session.config.dual_class_enabled = settings.dual_class
-        if settings.gender is not None:
-            session.config.gender = settings.gender
-        if settings.min_level is not None:              # GenerationConfig keeps min <= max
-            session.config.set_min_level(settings.min_level)
-        if settings.max_level is not None:
-            session.config.set_max_level(settings.max_level)
+        session.apply_settings(settings)
+        if session.signed_in_player():
+            session.store_settings()
     return command(session, action)
 
 
@@ -720,9 +798,9 @@ def save_date(saved):                                   # "Feb 3, 2025", then "1
 
 
 @app.get('/api/saves')
-def saves():
+def saves(session: Visitor):
     with engine_lock:
-        dates = db.list_saves(save_owner())
+        dates = db.list_saves(save_owner(session))
     return [{'name': f'Slot {number}', 'saved': save_date(dates[number]) if number in dates else None}
             for number in range(1, SAVE_SLOTS + 1)]
 
@@ -732,7 +810,7 @@ def save_party(slot: Slot, session: Visitor):           # overwrites; the page a
     def action():
         if session.party.is_empty():
             refuse('There is no party to save.')
-        db.save_party(save_owner(), slot.slot, session.party.to_dict())
+        db.save_party(save_owner(session), slot.slot, session.party.to_dict())
         session.unsaved = False
         session.message = f'The party has been saved in {slot.save_name}'
     return command(session, action)
@@ -741,7 +819,7 @@ def save_party(slot: Slot, session: Visitor):           # overwrites; the page a
 @app.post('/api/load-party')
 def load_party(slot: Slot, session: Visitor):
     def action():
-        data = db.load_party(save_owner(), slot.slot)
+        data = db.load_party(save_owner(session), slot.slot)
         if data is None:
             refuse(f'{slot.save_name} is empty.')
         try:
@@ -756,16 +834,105 @@ def load_party(slot: Slot, session: Visitor):
 @app.post('/api/delete-save')
 def delete_save(slot: Slot, session: Visitor):          # the page asks first
     def action():
-        if not db.delete_save(save_owner(), slot.slot):
+        if not db.delete_save(save_owner(session), slot.slot):
             refuse(f'{slot.save_name} is already empty.')
         session.message = f'The save in {slot.save_name} has been deleted'
     return command(session, action)
+
+
+# -------------------------------------------------------------------- account
+
+@app.get('/sign-in')
+async def sign_in(request: Request):                    # off to Google's page, which always asks which account to use
+    try:
+        return await google.authorize_redirect(request, request.url_for('back_from_google'), prompt='select_account')
+    except Exception as error:                          # Google can't be reached
+        print(f'Could not start signing in: {error!r}')
+        return RedirectResponse('/?sign-in=failed', status_code=303)
+
+
+@app.get('/auth/google')                                # must match the address registered with Google
+async def back_from_google(request: Request):
+    try:
+        token = await google.authorize_access_token(request)    # checks that this really came from Google, for us
+        person = token['userinfo']
+        google_id, email = person['sub'], person.get('email')
+    except Exception as error:
+        cancelled = request.query_params.get('error') == 'access_denied'
+        if not cancelled:
+            print(f'Sign-in failed: {error!r}')
+        return RedirectResponse(f"/?sign-in={'cancelled' if cancelled else 'failed'}", status_code=303)
+    request.session.clear()
+    return await run_in_threadpool(finish_sign_in, request, google_id, email)
+
+
+def finish_sign_in(request, google_id, email):
+    response = RedirectResponse('/?sign-in=done', status_code=303)
+    try:
+        session = open_session(request, response, replace_lost=True)
+        with engine_lock:
+            token = db.start_login(db.player_for('google', google_id, email))
+            session.sync_blend()
+            session.sign_in(db.find_login(token))
+            session_id = sessions.renew_id(session)
+    except SQLAlchemyError as error:
+        print(f'Sign-in failed, because of the database: {error!r}')
+        return RedirectResponse('/?sign-in=failed', status_code=303)
+    set_cookie(request, response, SESSION_COOKIE, session_id, COOKIE_LIFETIME)
+    set_cookie(request, response, LOGIN_COOKIE, token, int(database.LOGIN_LIFETIME.total_seconds()))
+    return response
+
+
+@app.post('/api/profile-name')
+def change_profile_name(new: ProfileName, session: Visitor):
+    def action():
+        player = session.signed_in_player()
+        if player is None:
+            refuse('Sign in to choose a profile name.')
+        try:
+            name = signin.tidy_name(new.name)
+        except ValueError as problem:
+            refuse(str(problem))
+        if not db.rename_player(player['id'], name):
+            refuse(f'{name} is taken. Please choose another name.')
+        for other in sessions.of_player(player['id']):
+            other.player['name'] = name
+        session.message = f'Your profile name is {name}'
+    return command(session, action)
+
+
+@app.post('/api/sign-out')
+def sign_out(request: Request, response: Response, session: Visitor):       # this browser only; the party stays
+    def action():
+        db.end_login(request.cookies.get(LOGIN_COOKIE, ''))
+        session.player = None
+        session.message = 'You have signed out'
+    state = command(session, action)
+    response.delete_cookie(LOGIN_COOKIE)
+    return state
+
+
+@app.post('/api/delete-account')
+def delete_account(response: Response, session: Visitor):       # the page asks first
+    def action():
+        player = session.signed_in_player()
+        if player is None:
+            refuse('Sign in to delete your account.')
+        db.delete_player(player['id'])
+        for other in sessions.of_player(player['id']):          # signs out their other browsers too
+            other.player = None
+        session.unsaved = True                          # any save of this party has just gone
+        session.message = 'Your account and its saves have been deleted'
+    state = command(session, action)
+    response.delete_cookie(LOGIN_COOKIE)
+    return state
 
 
 if __name__ == '__main__':
     import uvicorn
     try:
         db = database.open_database()
-    except database.DatabaseProblem as problem:
+        google = signin.google_client()
+    except (database.DatabaseProblem, signin.SignInProblem) as problem:
         sys.exit(f"\nThe server didn't start.\n\n{problem}\n")
     uvicorn.run(app, host='127.0.0.1', port=8000)       # 127.0.0.1 = reachable from this computer only
