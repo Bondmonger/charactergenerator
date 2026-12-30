@@ -1,0 +1,11 @@
+# What the public site installs.  Only what webapp.py needs, so the desktop program's libraries stay off the server.
+# The versions are fixed, so an update to one of them can't break the live site by surprise.
+fastapi==0.170.4
+uvicorn==0.58.0
+httpx2==2.18.4
+numpy==2.6.0
+pandas==3.1.2
+sqlalchemy==2.1.10
+psycopg[binary]==3.3.11
+authlib==1.10.0
+itsdangerous==2.2.0

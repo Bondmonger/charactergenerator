@@ -32,10 +32,10 @@ def google_client(env_path=ENV_PATH):
     if missing:
         raise SignInProblem(f"{' and '.join(missing)} can't be found in\n{env_path}\n"
                             f'Each goes on a line of its own, like this:\n{missing[0]}=the value from Google')
-    # openid, email and profile are the basic identity permissions, which need no approval from Google
+    # openid and email are basic identity permissions, which need no approval from Google.  We don't ask for their name.
     return OAuth().register('google', server_metadata_url=GOOGLE_ADDRESSES, client_id=values['GOOGLE_CLIENT_ID'],
                             client_secret=values['GOOGLE_CLIENT_SECRET'],
-                            client_kwargs={'scope': 'openid email profile'})
+                            client_kwargs={'scope': 'openid email'})
 
 
 def tidy_name(name):

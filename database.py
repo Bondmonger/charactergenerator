@@ -5,6 +5,8 @@ folder, which is never committed.  This line holds it (signin.py describes the o
 
 DATABASE_PASSWORD=your password
 
+On the public site there is no .env: the host supplies DATABASE_URL, which says where its database is.
+
 There are no game rules here.  A saved party is the dictionary Party.to_dict() makes, stored as JSON, the same as
 in the desktop app's save files.
 """
@@ -129,11 +131,11 @@ class Database:
             db.execute(players.delete().where(players.c.id == player_id))
 
     def list_saves(self, player_id):
-        """{slot number: when it was saved, in this computer's time zone}, for the slots in use."""
+        """{slot number: when it was saved}, for the slots in use."""
         with self.engine.connect() as db:
             rows = db.execute(sa.select(saves.c.slot, saves.c.saved).where(
                 saves.c.player_id == player_id).order_by(saves.c.slot))
-            return {slot: saved.replace(tzinfo=timezone.utc).astimezone() for slot, saved in rows}
+            return {slot: saved.replace(tzinfo=timezone.utc) for slot, saved in rows}
 
     def save_party(self, player_id, slot, party):       # overwrites whatever the slot holds
         values = {'party': party, 'saved': utc_now()}
@@ -155,9 +157,20 @@ class Database:
         return saves.c.player_id == player_id, saves.c.slot == slot
 
 
+def connect(url):                                       # pre_ping: reconnects by itself if PostgreSQL has restarted
+    return Database(make_engine(url, pool_pre_ping=True, connect_args={'connect_timeout': 5}))
+
+
 def open_database(env_path=ENV_PATH, host='localhost', port=5432):
-    """Connect to PostgreSQL on this computer, or raise DatabaseProblem saying what's wrong in plain words."""
+    """Connect to PostgreSQL, on this computer unless there's a DATABASE_URL, or raise DatabaseProblem saying what's
+    wrong in plain words."""
     config = Config(env_path) if os.path.exists(env_path) else Config()
+    address = config('DATABASE_URL', default='')
+    if address:                                         # on the public site
+        try:
+            return connect(sa.make_url(address).set(drivername='postgresql+psycopg'))
+        except sa.exc.OperationalError as error:
+            raise DatabaseProblem(f"The host's database isn't answering:\n{error.orig}") from None
     password = config('DATABASE_PASSWORD', default='')
     if not password:
         raise DatabaseProblem(f'There is no database password. Make a file named .env (nothing before the dot) at\n'
@@ -165,8 +178,7 @@ def open_database(env_path=ENV_PATH, host='localhost', port=5432):
                               f'DATABASE_PASSWORD=your password')
     url = sa.URL.create('postgresql+psycopg', 'postgres', password, host, port, DATABASE_NAME)
     try:
-        # pre_ping: reconnects by itself if PostgreSQL has restarted
-        return Database(make_engine(url, pool_pre_ping=True, connect_args={'connect_timeout': 5}))
+        return connect(url)
     except sa.exc.OperationalError as error:
         reason = str(error.orig).strip()
         if 'password authentication failed' in reason:

@@ -3808,6 +3808,41 @@ class TestWebApp(unittest.TestCase):
             state = self.send('rename', name=name)
         return state
 
+    # ------------------------------------------------------ the public site
+
+    def test_health_check_never_waits(self):
+        with self.webapp.engine_lock:                   # as during a long bulk run
+            self.assertEqual(self.client.get('/health').json(), {'status': 'ok'})
+
+    def test_privacy_page_loads(self):
+        self.assertIn('Delete Account', self.client.get('/privacy').text)
+        self.assertIn('href="/privacy"', self.client.get('/').text)
+
+    def test_public_site_installs_what_it_imports(self):
+        """requirements-web.txt is its own list, so a library added to the web code must be added there too."""
+        import ast
+        import sys
+        with open(os.path.join(PROJECT_ROOT, 'requirements-web.txt')) as fh:
+            listed = {line.split('==')[0].split('[')[0] for line in fh if line.strip() and not line.startswith('#')}
+        listed |= {'starlette', 'pydantic'}             # these come with fastapi
+        ours, needed, waiting = set(), set(), ['webapp']
+        while waiting:                                  # follow our own modules from webapp.py
+            module = waiting.pop()
+            path = os.path.join(PROJECT_ROOT, module + '.py')
+            if module in ours:
+                continue
+            if not os.path.exists(path):
+                needed.add(module)
+                continue
+            ours.add(module)
+            with open(path, encoding='utf-8') as fh:
+                for node in ast.walk(ast.parse(fh.read())):
+                    if isinstance(node, ast.Import):
+                        waiting += [name.name.split('.')[0] for name in node.names]
+                    elif isinstance(node, ast.ImportFrom):
+                        waiting.append(node.module.split('.')[0])
+        self.assertEqual(needed - set(sys.stdlib_module_names) - listed, set())
+
     # ---------------------------------------------------- page and settings
 
     def test_page_loads(self):
@@ -4326,9 +4361,13 @@ class TestWebApp(unittest.TestCase):
         state = self.client.get('/api/state').json()
         self.assertEqual(([m['name'] for m in state['party']], state['unsaved']), (['Ann'], True))
 
-    def test_save_date_wording(self):
-        from datetime import datetime
-        self.assertEqual(self.webapp.save_date(datetime(2025, 2, 3, 13, 5)), 'Feb 3, 2025\n01:05 PM')
+    def test_save_dates_carry_their_time_zone(self):       # so the page can show them in the player's own
+        from datetime import datetime, timedelta, timezone
+        self.sign_in(name='Ann')
+        self.fill_party('Ann')
+        self.send('save-party', slot=1)
+        saved = datetime.fromisoformat(self.client.get('/api/saves').json()[0]['saved'])
+        self.assertLess(abs(datetime.now(timezone.utc) - saved), timedelta(minutes=1))
 
     # ---------------------------------------------------------- Bulk Maker
 

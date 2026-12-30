@@ -3,6 +3,8 @@
 To start it, run this file (right-click > Run in PyCharm, or "python webapp.py"), then open
 http://127.0.0.1:8000 in a browser.  To stop it, press the red Stop button in PyCharm or Ctrl+C.
 
+The public site runs this same file.  Its host sets PORT, and render.yaml tells it the rest.
+
 There are no game rules here.  Every command calls gameservices or Party, the same code the desktop
 app uses, and every reply is the whole screen (Session.state), which webpage.html then draws.
 
@@ -44,6 +46,7 @@ from party import Party, PartyEventType
 
 PROJECT_FOLDER = os.path.dirname(os.path.abspath(__file__))
 PAGE_PATH = os.path.join(PROJECT_FOLDER, 'webpage.html')
+PRIVACY_PATH = os.path.join(PROJECT_FOLDER, 'privacy.html')
 SAVE_SLOTS = 8
 ATTRIBUTES = ('Str', 'Int', 'Wis', 'Dex', 'Con', 'Cha', 'Com')
 SESSION_COOKIE = 'chargen_session'
@@ -436,7 +439,7 @@ class Sessions:
 sessions = Sessions()
 db = None                                               # the Database, opened when the server starts
 google = None                                           # what talks to Google, likewise
-app = FastAPI(title="1e Character Generator")
+app = FastAPI(title="1e Character Generator", openapi_url=None)     # no public list of commands
 # A third cookie, for the minute or so someone spends on Google's page: Authlib uses it to check that the person who
 # comes back is the one who left.  Its key is new each time the server starts, which only undoes unfinished sign-ins.
 app.add_middleware(SessionMiddleware, secret_key=secrets.token_hex(32), session_cookie='chargen_signing_in',
@@ -451,7 +454,7 @@ def refuse(reason):                                     # the command isn't avai
 def database_failed(request, error):                    # any command that needs the database, when it isn't working
     print(f'Database error in {request.url.path}: {error!r}')
     return JSONResponse(status_code=503, content={
-        'detail': "The database isn't working, so nothing was changed. The details are in PyCharm's Run window."})
+        'detail': "The database isn't working, so nothing was changed. Please try again in a minute."})
 
 
 def save_owner(session):                                # whose saves to use
@@ -598,6 +601,16 @@ class Destination(BaseModel):
 @app.get('/', include_in_schema=False)
 def page():
     return FileResponse(PAGE_PATH, headers={'Cache-Control': 'no-cache'})
+
+
+@app.get('/privacy', include_in_schema=False)
+def privacy():
+    return FileResponse(PRIVACY_PATH, headers={'Cache-Control': 'no-cache'})
+
+
+@app.get('/health', include_in_schema=False)
+async def health():                                     # the host asks this every few seconds.  It waits for nothing,
+    return {'status': 'ok'}                             # so a long bulk run can't make the site look dead
 
 
 @app.get('/api/options')
@@ -793,15 +806,11 @@ def bulk_breakdown(view: BulkView, session: Visitor):   # looks at the last samp
 
 # ---------------------------------------------------------------------- saves
 
-def save_date(saved):                                   # "Feb 3, 2025", then "1:19 AM" on a line of its own
-    return f"{saved:%b} {saved.day}, {saved.year}\n{saved:%I:%M %p}"
-
-
 @app.get('/api/saves')
 def saves(session: Visitor):
     with engine_lock:
         dates = db.list_saves(save_owner(session))
-    return [{'name': f'Slot {number}', 'saved': save_date(dates[number]) if number in dates else None}
+    return [{'name': f'Slot {number}', 'saved': dates[number].isoformat() if number in dates else None}
             for number in range(1, SAVE_SLOTS + 1)]
 
 
@@ -826,8 +835,7 @@ def load_party(slot: Slot, session: Visitor):
             session.load(slot.save_name, data)
         except Exception as error:                      # a damaged save, or one from a much older version
             print(f'Could not load {slot.save_name}: {error!r}')
-            refuse(f"{slot.save_name} couldn't be opened, so your current party is unchanged. "
-                   f"The details are in PyCharm's Run window.")
+            refuse(f"{slot.save_name} couldn't be opened, so your current party is unchanged.")
     return command(session, action)
 
 
@@ -935,4 +943,9 @@ if __name__ == '__main__':
         google = signin.google_client()
     except (database.DatabaseProblem, signin.SignInProblem) as problem:
         sys.exit(f"\nThe server didn't start.\n\n{problem}\n")
-    uvicorn.run(app, host='127.0.0.1', port=8000)       # 127.0.0.1 = reachable from this computer only
+    port = os.environ.get('PORT')
+    if port:                                            # the public site.  Visitors arrive through the host's own
+        uvicorn.run(app, host='0.0.0.0', port=int(port),        # server, which says whether they used https
+                    proxy_headers=True, forwarded_allow_ips='*')
+    else:
+        uvicorn.run(app, host='127.0.0.1', port=8000)   # 127.0.0.1 = reachable from this computer only

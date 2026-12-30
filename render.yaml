@@ -1,0 +1,36 @@
+# Tells Render, the host, how to run the public site.  Render reads this file from GitHub.
+# Each push to master goes live by itself, but only if GitHub's automatic tests pass.
+
+services:
+  - type: web
+    name: natesmapgame
+    runtime: python
+    region: virginia
+    plan: 0.5c-512mb                    # $7 a month when this was written
+    buildCommand: pip install -r requirements-web.txt
+    startCommand: python webapp.py
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: PYTHONUNBUFFERED           # so messages reach Render's log straight away
+        value: "1"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: natesmapgame-db
+          property: connectionString
+      - key: GOOGLE_CLIENT_ID           # Render asks for these two once.  They are never written here.
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+
+databases:
+  - name: natesmapgame-db
+    plan: 0.1c-256mb                    # $6 a month when this was written
+    region: virginia
+    postgresMajorVersion: "18"
+    diskSizeGB: 1                       # can be raised later, never lowered
+    databaseName: chargen
+    user: chargen
+    ipAllowList: []                     # only the site itself can reach it, not the internet

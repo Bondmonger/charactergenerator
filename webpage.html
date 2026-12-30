@@ -110,6 +110,8 @@
   #methods button { display: block; width: 100%; padding: 6px 10px; border: 4px ridge var(--bevel); text-align: center; }
   #methods strong { display: block; margin-bottom: 6px; }
   #methods button:active { border-style: inset; }
+  #fine-print { align-self: end; padding-bottom: 6px; font-size: 8pt; white-space: pre; }      /* in the empty unit at the bottom */
+  #fine-print a { color: #8a8a8a; }
   #menu-screen:not([hidden]) ~ footer #message { position: absolute; bottom: 100%; width: 100%; background: var(--black); }
   #menu-screen:not([hidden]) ~ footer #message:empty { display: none; }      /* it appears in the empty unit */
   #roll-top { display: grid; grid-template-columns: 1fr 28ch 21ch; }
@@ -223,6 +225,7 @@
   <section id="menu-screen" hidden>
     <div id="welcome" class="panel">WELCOME TO NATHAN'S 1E AD&amp;D CHARACTER GENERATOR<p>Which method would you like to use?</p></div>
     <div id="methods"></div>
+    <p id="fine-print"><a href="/privacy">Privacy</a>  <a href="https://github.com/Bondmonger/charactergenerator">GitHub</a></p>
   </section>
   <section id="roll-screen" hidden>
     <div id="roll-title" class="panel"></div>
@@ -293,7 +296,11 @@ let picked = null;      // Methods I-IV: the race or class chosen first: {kind: 
 let busy = false;
 let working = null;     // while a Bulk Maker sample is generated: {text, timer}
 
-const OUTDATED = 'This page and the server are different versions. Stop and restart webapp.py in PyCharm, then refresh this page.';
+const AT_HOME = ['localhost', '127.0.0.1'].includes(location.hostname);        // running from PyCharm, not the public site
+const OUTDATED = AT_HOME
+  ? 'This page and the server are different versions. Stop and restart webapp.py in PyCharm, then refresh this page.'
+  : 'The site has been updated. Please refresh this page.';
+const DETAILS = AT_HOME ? " The details are in PyCharm's Run window." : ' Please try again in a minute.';
 
 function element(tag, properties = {}, ...children) {
   const node = Object.assign(document.createElement(tag), properties);
@@ -308,7 +315,8 @@ async function request(url, options) {
   try {
     response = await fetch(url, options);
   } catch {
-    throw new Error("Can't reach the server. Start webapp.py in PyCharm, then reload this page.");
+    throw new Error(AT_HOME ? "Can't reach the server. Start webapp.py in PyCharm, then reload this page."
+      : "Can't reach the site. Check your connection, then try again.");
   }
   if (response.ok) return response.json();
   if ([404, 405, 422].includes(response.status)) {        // the server doesn't know this command, so it's an older one
@@ -316,7 +324,7 @@ async function request(url, options) {
   }
   const reply = await response.json().catch(() => ({}));
   throw new Error(typeof reply.detail === 'string' ? reply.detail
-    : `That didn't work (error ${response.status}). The details are in PyCharm's Run window.`);
+    : `That didn't work (error ${response.status}).${DETAILS}`);
 }
 
 async function send(command, body = {}) {           // runs one command, then redraws the screen
@@ -791,12 +799,18 @@ function drawBulk() {                               // the server sends finished
     ...(below ? [turn(below, 'below')] : []));
 }
 
+function saveDate(saved) {                          // in the player's own time zone, with the time on a second line
+  const when = new Date(saved);
+  return when.toLocaleDateString('en-US', {month: 'short', day: 'numeric', year: 'numeric'}) + '\n' +
+    when.toLocaleTimeString('en-US', {hour: '2-digit', minute: '2-digit'});
+}
+
 function drawSlots() {
   const titles = {save: 'Save Party: choose a slot', load: 'Load Party: choose a slot', delete: 'Delete a Save: choose a slot'};
   get('slots-title').textContent = titles[slotAction];
   get('slots').replaceChildren(...saves.map((slot, i) => {
     const button = element('button', {type: 'button', onclick: () => pickSaveSlot(i),
-      disabled: slotAction !== 'save' && !slot.saved}, 'Slot ', element('u', {textContent: i + 1}), `\n${slot.saved ?? '<empty>'}`);
+      disabled: slotAction !== 'save' && !slot.saved}, 'Slot ', element('u', {textContent: i + 1}), `\n${slot.saved ? saveDate(slot.saved) : '<empty>'}`);
     button.dataset.key = `slot ${i}`;
     return button;
   }));
@@ -991,7 +1005,7 @@ get('dual-class').addEventListener('change', event => send('settings', {dual_cla
       return;
     }
     state.message = signedIn === 'cancelled' ? 'Sign-in was cancelled'
-      : "Signing in didn't work. Please try again. The details are in PyCharm's Run window.";
+      : "Signing in didn't work." + DETAILS;
     draw();
   } catch (error) {
     get('message').textContent = error.message;
