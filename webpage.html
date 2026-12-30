@@ -73,6 +73,7 @@
   button.action u { color: var(--blue); }       /* blue does something here */
   button:hover, .selected { background: var(--bright); color: var(--black); }
   #nav .selected { cursor: default; }
+  #nav .short { display: none; }       /* phones show this name in place of the full one */
   #nav button:not(.selected):hover { background: #2e2e2e; color: var(--bright); }      /* white is only for the current screen */
   #nav button:not(.selected):hover u { color: var(--green); }
   button:hover u, .selected u { color: inherit; }
@@ -199,23 +200,99 @@
     #nav, #commands { font-size: 14px; }
     #nav button, #commands:not(.asking) button { width: 16ch; }
   }
-  @media (max-width: 720px) {
+  /* Phones, upright or on their side.  PHONE in the script holds the same test, for what styles alone can't do.
+     Everything to press is at least 40px tall, and the navigation bar stays at the bottom of the screen. */
+  @media (max-width: 720px), (max-height: 500px) and (pointer: coarse) {
     body { font-size: 14px; }
-    #sheet-screen { grid-template-columns: 1fr; grid-template-areas: "header" "title" "scores" "details" "party" "settings"; }
+    main { min-height: 100vh; min-height: 100dvh; padding-bottom: 128px; }      /* clears the bar, and a message above it */
+    footer { position: static; margin-top: 0; }
+    select, input[type=text] { height: 40px; font-size: 16px; }      /* any smaller and iPhones zoom in on them */
+    input[type=checkbox] { width: 26px; height: 26px; }
+    #settings label { min-height: 40px; grid-template-columns: auto minmax(0, auto); }
+    #settings label > span { width: 16ch; }
+    #settings .wide-choice > span, #roll-top #settings span { width: auto; }
+    #settings select { max-width: 100%; }
+    footer #commands .unavailable:last-child { display: none; }
+    button.command u, #account-button u { color: inherit; text-decoration: none; }      /* no keyboard, so no hotkeys */
+    .member u, #roster u, .slots u { text-decoration: none; }
+
+    #nav { position: fixed; z-index: 3; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: repeat(5, 1fr);
+           border-width: 2px 0 0; background: var(--black); padding-bottom: env(safe-area-inset-bottom); }
+    #nav button { width: auto; height: 50px; padding: 0; }
+    #nav .full { display: none; }
+    #nav .short { display: inline; }
+    footer #message.panel { position: fixed !important; z-index: 2; left: 0; right: 0; bottom: calc(52px + env(safe-area-inset-bottom));
+           width: auto; min-height: 0; border: 0; border-top: 1px solid var(--bevel); background: var(--black); color: var(--bright); }
+    footer #message:empty { display: none; }        /* it lies over the page, so nothing moves when it comes and goes */
+
+    .command { min-height: 44px; text-align: center; }
+    #commands:not(.asking) { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; }
+    #commands:not(.asking) button { width: auto; border: 1px solid #555; padding: 0; }
+    #commands.asking { padding: 8px 10px; gap: 8px 1ch; align-content: start; }
+    #commands.asking .command { border: 1px solid #555; }
+    #commands input { height: 44px; width: 100%; }
+    #account-button::after { content: ''; position: absolute; inset: -13px -16px; }      /* a bigger target than it looks */
+    #fine-print a { display: inline-block; padding: 8px 12px; }
+
+    #sheet-screen { grid-template-columns: 1fr; grid-template-rows: none;
+                    grid-template-areas: "header" "title" "scores" "details" "commands" "party" "settings"; }
+    #sheet-screen #commands { grid-area: commands; }
     #title { min-height: calc(3.75em + 20px); }      /* room for the longest race and class to wrap */
-    #message { min-height: calc(3.75em + 20px); }
-    #scores { display: flex; gap: 6ch; }
-    #dice.one { grid-template-columns: repeat(7, 1fr); }
-    #dice.twelve { grid-template-columns: 3ch 4ch repeat(12, 2.6ch); justify-content: start; }
+    #combat { display: flex; gap: 4ch; margin-bottom: 6px; }
+    #combat dt { width: auto; }
+    #attributes { display: grid; grid-template-columns: repeat(auto-fit, minmax(156px, 1fr)); }
+    #attributes div { align-items: center; min-height: 40px; }
+    #attributes div > span { margin-left: auto; white-space: nowrap; }
+    #scores #attributes dd { min-width: 0; }
+    #scores button { width: 38px; height: 38px; text-align: center; font-size: 18px; }
+    .member:not(.heading) { min-height: 40px; align-items: center; align-content: center; }
+
+    #dice { min-height: 104px; }
+    #dice.one { grid-template-columns: repeat(7, 1fr); grid-template-rows: auto 44px 1.25em; }
+    #dice.twelve { grid-template-columns: 3ch 4ch repeat(12, minmax(0, 1fr)); padding: 6px 2px; }
+    #roll-top { grid-template-columns: 1fr 17ch; }
+    #roll-actions { align-items: stretch; }
+    #roll-actions .command { width: auto; border: 1px solid #555; }
     .choices { grid-template-columns: 1fr; }
-    .choices > div { height: 16em; }
-    footer { position: static; }                       /* too tall here to cover the page */
-    #bulk-top #settings { grid-auto-rows: auto; }
-    #settings .wide-choice { grid-template-columns: 1fr; }       /* label above, so the longest class fits */
-    #settings .wide-choice span { text-align: left; }
-    .share { grid-template-columns: 7ch 1fr; }
+    .choices > div { height: auto; min-height: 56px; overflow: visible; grid-auto-rows: auto; column-gap: 8px; }
+    #races, #classes { grid-template-columns: 1fr 1fr; }
+    .choices button { min-height: 40px; white-space: normal; overflow-wrap: anywhere; }
+
+    /* Party lists: three short lines for each character in place of the wide table */
+    #roster { overflow: visible; padding: 6px 4px; }
+    .unit { display: grid; grid-template-columns: 2ch 1fr auto; column-gap: 1ch; width: 100%; min-height: calc(3.75em + 10px);
+            padding: 4px 6px; border-top: 1px solid #333; align-content: start; }
+    .unit b { font-weight: normal; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .unit .stats { white-space: pre; }
+    .unit .about { grid-column: 2 / -1; color: var(--text); }       /* wraps under Dmg and MV when it's long */
+    .unit .about .stats { float: right; margin-left: 1ch; color: var(--bright); }
+    #full-actions .command:not(.generate) { border: 1px solid #555; }
     #pie { width: 112px; height: 112px; }
+
+    #bulk-top #settings { grid-auto-rows: auto; }
+    #bulk-top #settings label { min-height: 42px; }
+    #settings .wide-choice { grid-template-columns: 1fr; gap: 2px; }       /* label above, so the longest class fits */
+    #settings .wide-choice span { text-align: left; }
+    #settings .wide-choice select { width: 100%; }
+    #bulk-rows, #bulk-breakdown { overflow: visible; padding: 6px 2px; }
+    #bulk-rows { grid-template-rows: none; grid-auto-rows: 34px; font-size: 12px; }
+    .stat { grid-template-columns: minmax(0, 1fr) 8.5ch 6.5ch 5ch 5ch; min-width: 0; align-items: center; padding: 0 2px; }
+    #bulk-breakdown { grid-template-rows: none; min-height: 28em; scroll-margin-top: 8px; }
+    .share { grid-template-columns: 7ch 1fr; }
+    .share > span:last-child { white-space: normal; }
+    .share button { min-height: 40px; }
     .share.heading > span { text-align: left; }
+  }
+  @media (max-width: 350px) { .stat > :first-child { font-size: 11px; } }
+  /* A touch leaves its button looking hovered over until the next touch, so touch screens don't get that look */
+  @media (hover: none) {
+    button:not(.selected, .picked):hover, #nav button:not(.selected):hover { background: var(--black); color: var(--bright); }
+    .generate.command:hover { background: #1c1c1c; }
+    .choices button.ruled-out:hover:enabled { color: #7a7a7a; }
+    #scores button:hover { color: var(--text); }
+    #account-button.signed-in:not(.selected):hover { color: var(--orange); }
+    .member:not(.selected):hover u, #roster button:hover u, .slots button:hover u { color: var(--green); }
+    button:not(:disabled):active, #nav button:not(.selected):active { background: #444; }
   }
 </style>
 </head>
@@ -281,6 +358,7 @@
 <script>
 const get = id => document.getElementById(id);
 const DASH = '-';
+const PHONE = matchMedia('(max-width: 720px), (max-height: 500px) and (pointer: coarse)');      // the same test as in the styles
 let state = null;       // the last state the server sent
 let screen = 'menu';    // menu, roll (Methods I-V), sheet, expanded (Party Roster),
                         // full (Party Maker), bulk (Bulk Maker), slots (saves) or account
@@ -354,9 +432,11 @@ async function send(command, body = {}) {           // runs one command, then re
 function setMode(newMode) {
   mode = newMode;
   draw();
+  if (PHONE.matches && mode !== 'normal') get('commands').scrollIntoView({block: 'center'});       // clear of the bar and keyboard
 }
 
 function show(newScreen) {
+  if (PHONE.matches && newScreen !== screen) scrollTo(0, 0);
   screen = newScreen;
   mode = 'normal';
   state.message = '';
@@ -400,7 +480,7 @@ function liftOrSwap(index) {                        // Methods I and II: click o
 
 function pickRaceOrClass(kind, name) {              // choose one, then its partner; click it again to undo
   if (state.roll.method === 5) {
-    if (kind === 'classes') send('choose-class', {charclass: name});
+    if (kind === 'classes') send('choose-class', {charclass: name}).then(() => PHONE.matches && scrollTo(0, 0));      // up to the races
     else send('create-character', {race: name, charclass: state.roll.charclass});
   } else if (!picked || picked.kind === kind) {
     picked = picked?.name === name ? null : {kind, name};
@@ -532,9 +612,10 @@ function commands() {
 }
 
 // The navigation bar: [key, label, screen].  The current screen is highlighted and its hotkey is off, which is
-// what frees C for New Character on the character sheet.
-const SCREENS = [['e', 'MAIN M_ENU', 'menu'], ['c', '_CHARACTER SHEET', 'sheet'], ['p', '_PARTY ROSTER', 'expanded'],
-                 ['m', 'PARTY _MAKER', 'full'], ['b', '_BULK MAKER', 'bulk']];
+// what frees C for New Character on the character sheet.  The last item is the short name that phones show.
+const SCREENS = [['e', 'MAIN M_ENU', 'menu', 'MENU'], ['c', '_CHARACTER SHEET', 'sheet', 'SHEET'],
+                 ['p', '_PARTY ROSTER', 'expanded', 'ROSTER'], ['m', 'PARTY _MAKER', 'full', 'MAKER'],
+                 ['b', '_BULK MAKER', 'bulk', 'BULK']];
 
 async function pickMember(position) {               // a party number: choose a member, or its new place
   if (position >= state.party.length) return;
@@ -561,13 +642,15 @@ function commandButton([key, label, action, kind]) {
 }
 
 function drawNavigation() {
-  get('nav').replaceChildren(...SCREENS.map(([key, label, target]) => {
+  const names = (full, short) => [element('span', {className: 'full'}, ...full), element('span', {className: 'short', textContent: short})];
+  get('nav').replaceChildren(...SCREENS.map(([key, label, target, short]) => {
     if (target !== screen) {
       const button = commandButton([key, label, () => show(target), 'view']);
+      button.replaceChildren(...names([...button.childNodes], short));
       button.dataset.key = `screen ${target}`;
       return button;
     }
-    const here = element('button', {type: 'button', className: 'command selected', textContent: label.replace('_', '')});
+    const here = element('button', {type: 'button', className: 'command selected'}, ...names([label.replace('_', '')], short));
     here.setAttribute('aria-current', 'page');
     here.dataset.key = `screen ${target}`;
     return here;
@@ -647,7 +730,7 @@ function drawRoll() {
     get(kind).replaceChildren(...roll[kind].map(name => {
       const isPicked = choice?.kind === kind && choice.name === name;
       const ruledOut = choice && !isPicked && (choice.kind === kind || !partners.has(name));
-      const button = element('button', {type: 'button', textContent: name, onclick: () => pickRaceOrClass(kind, name),
+      const button = element('button', {type: 'button', textContent: PHONE.matches ? name.replaceAll('/', '/\u200b') : name, onclick: () => pickRaceOrClass(kind, name),
         className: isPicked ? 'picked' : ruledOut ? 'ruled-out' : '', disabled: roll.charclass !== null ? kind === 'classes' : ruledOut && choice.kind !== kind});
       if (isPicked) button.setAttribute('aria-pressed', true);
       button.dataset.key = `${kind} ${name}`;
@@ -659,7 +742,7 @@ function drawRoll() {
 function rollHint() {
   const roll = state.roll;
   if (roll.method === 5 && roll.charclass === null) return 'Choose a class to roll for.';
-  if (roll.method === 5) return roll.races.length ? 'Choose a race.' : 'These attributes don\'t meet the class minimums. Press R to reroll.';
+  if (roll.method === 5) return roll.races.length ? 'Choose a race.' : 'These attributes don\'t meet the class minimums. ' + (PHONE.matches ? 'Tap Reroll.' : 'Press R to reroll.');
   if (roll.chosen === null) return 'Choose one of the twelve characters.';
   if (!roll.races.length) return `These attributes don't qualify for any class${roll.can_swap ? ' in this order' : ''}.`;
   if (lifted !== null) return 'Choose the attribute to swap it with, or click it again to cancel.';
@@ -709,7 +792,25 @@ function drawParty() {
   get('party').replaceChildren(...rows);
 }
 
+function drawUnits() {                              // the same on a phone: HP to MV on the right, the rest beside them
+  const pad = (value, width) => String(value ?? DASH).padStart(width);
+  get('roster').replaceChildren(...Array.from({length: state.party_size}, (_, i) => {       // always eight, as in the table
+    const m = state.party[i], number = element('u', {textContent: i + 1});
+    if (!m) return element('div', {className: 'unit'}, number);
+    const damage = m.damage_bonus > 0 ? `+${m.damage_bonus}` : m.damage_bonus;
+    const alignment = m.alignment?.split(' ').map(word => word[0]).join('') ?? DASH;        // CG, only on the screen
+    const unit = element('button', {type: 'button', className: 'unit', onclick: () => pickMember(i)}, number,
+      element('b', {textContent: m.name || '(unnamed)'}),
+      element('span', {className: 'stats', textContent: `HP${pad(m.hp, 4)} AC${pad(m.ac, 3)} TH${pad(m.thac0, 3)}`}),
+      element('span', {className: 'about'}, element('span', {className: 'stats', textContent: `Dmg${pad(damage, 3)}  MV${pad(m.movement, 3)}"`}),
+        [m.level, m.race, m.character_class].filter(v => v !== null).join(' ') + `, ${alignment}`));
+    unit.dataset.key = `roster ${i}`;
+    return unit;
+  }));
+}
+
 function drawRoster() {                             // the expanded party table
+  if (PHONE.matches) return drawUnits();
   const widths = {Name: '', Race: '25ch', Level: '10ch', Alignment: '17ch', Class: '28ch',     // each includes 2ch padding
                   HP: '6ch', AC: '5ch', TH: '5ch', Dmg: '6ch', MV: '6ch'};
   const columns = Object.keys(widths);
@@ -772,14 +873,17 @@ function drawBulk() {                               // the server sends finished
 
   const cells = values => values.map(value => element('span', {textContent: value}));
   get('bulk-rows').replaceChildren(
-    element('div', {className: 'stat heading'}, ...cells(['', 'MEAN ', 'MEDIAN ', 'MINIMUM ', 'MAXIMUM '])),
+    element('div', {className: 'stat heading'}, ...cells(['', 'MEAN ', 'MEDIAN ', ...(PHONE.matches ? ['MIN ', 'MAX '] : ['MINIMUM ', 'MAXIMUM '])])),
     ...bulk.rows.map(row => {
       if (!row) return element('div');
       const chosen = bulk.breakdown.key === row.key && bulk.sample !== null;
       const values = (row.statistics ?? ['', '', '', '']).map(value => value ?? DASH)
         .map(value => value.endsWith('"') ? value : value + ' ');      // the inch mark gets its own column, so the digits line up
       const button = element('button', {type: 'button', className: 'stat' + (chosen ? ' selected' : ''), disabled: bulk.sample === null,
-        onclick: () => send('bulk-breakdown', {row: row.key})}, ...cells([row.label, ...values]));
+        onclick: async () => {
+          await send('bulk-breakdown', {row: row.key});
+          if (PHONE.matches) get('bulk-breakdown').scrollIntoView({behavior: 'smooth'});       // it's below the list there
+        }}, ...cells([row.label, ...values]));
       button.setAttribute('aria-pressed', chosen);
       button.dataset.key = `stat ${row.key}`;
       return button;
@@ -835,11 +939,14 @@ function drawCommands() {
     get(id).replaceChildren(...commands().filter(([, , , panel]) => panel === id).map(commandButton));
   }
   const bar = get('commands');
+  if (PHONE.matches && screen === 'sheet') get('details').after(bar);        // on a phone, above the party list
+  else get('nav').before(bar);
+  const key = name => PHONE.matches ? '' : ` (${name})`;
   bar.hidden = !['sheet', 'expanded', 'slots', 'account'].includes(screen);
   if (mode === 'normal') bar.style.minHeight = '';
   else if (!bar.classList.contains('asking')) bar.style.minHeight = `${bar.offsetHeight}px`;     // a question keeps the panel's height
   bar.classList.toggle('asking', mode !== 'normal');
-  const cancel = element('button', {type: 'button', className: 'command', textContent: 'Cancel (Esc)', onclick: () => setMode('normal')});
+  const cancel = element('button', {type: 'button', className: 'command', textContent: 'Cancel' + key('Esc'), onclick: () => setMode('normal')});
   if (mode === 'name' || mode === 'profile') {
     const [label, longest, current, rename] = mode === 'name'
       ? ['Enter character name:', 40, state.sheet.name, name => send('rename', {name})]
@@ -848,11 +955,11 @@ function drawCommands() {
     const accept = () => input.value.trim() ? rename(input.value) : setMode('normal');     // blank cancels
     input.addEventListener('keydown', event => { if (event.key === 'Enter') accept(); });
     bar.replaceChildren(element('label', {htmlFor: 'name', textContent: label}), input,
-      element('button', {type: 'button', className: 'command', textContent: 'Accept (Enter)', onclick: accept}), cancel);
+      element('button', {type: 'button', className: 'command', textContent: 'Accept' + key('Enter'), onclick: accept}), cancel);
     input.focus();
     input.select();
   } else if (mode === 'order') {
-    bar.replaceChildren(`Assign ${state.sheet.name || 'this character'}'s new position with a number key ` +
+    bar.replaceChildren(PHONE.matches ? `Tap ${state.sheet.name || 'this character'}'s new place in the list below.` : `Assign ${state.sheet.name || 'this character'}'s new position with a number key ` +
       `(1 through ${state.party.length}), or click a slot.`, cancel);
   } else if (mode === 'dual-class') {
     bar.replaceChildren('Choose destination class:', ...state.dual_class_options.map(destination =>
@@ -862,7 +969,7 @@ function drawCommands() {
     const answer = (label, action) => commandButton([label[1].toLowerCase(), label, action]);
     bar.replaceChildren(question.text, answer('_Yes', question.action), answer('_No', () => setMode('normal')));
   } else {
-    const back = element('button', {type: 'button', className: 'command', textContent: 'Back (Esc)',
+    const back = element('button', {type: 'button', className: 'command', textContent: 'Back' + key('Esc'),
       onclick: screen === 'account' ? leaveAccount : () => show('expanded')});
     const extra = screen === 'account' ? [back] : [];
     bar.replaceChildren(...(screen === 'slots' ? [back] : commands().filter(([, , , kind]) => !kind || kind === 'view').map(commandButton)), ...extra);
@@ -905,9 +1012,11 @@ function draw() {
   get('max-level').value = state.settings.max_level;
   get('oa-blend').value = state.settings.oa_blend;
   get('dual-class').checked = state.settings.dual_class;
-  const hint = screen === 'bulk' ? (state.bulk.sample ? '' : 'No sample yet. Press G to generate one.')
-    : state.party.length ? '' : {full: 'No party yet. Press G to generate one.', expanded: 'The party is empty.'}[screen];
-  get('message').textContent = working?.text || state.message || (screen === 'roll' ? rollHint() : hint) || '';
+  const generate = PHONE.matches ? 'Tap Generate to make one.' : 'Press G to generate one.';
+  const hint = screen === 'bulk' ? (state.bulk.sample ? '' : `No sample yet. ${generate}`)
+    : state.party.length ? '' : {full: `No party yet. ${generate}`, expanded: 'The party is empty.'}[screen];
+  get('message').textContent = working?.text || state.message ||
+    (screen !== 'roll' ? hint : PHONE.matches ? rollHint().replaceAll('click', 'tap') : rollHint()) || '';
   try { sessionStorage.setItem('screen', screen); } catch { /* storage is off: a refresh starts at the menu */ }
   drawCommands();
   drawNavigation();
@@ -956,6 +1065,7 @@ document.addEventListener('keydown', event => {
   }
 });
 
+PHONE.addEventListener('change', () => { if (state) draw(); });       // a phone was turned, or a window resized
 get('account-button').addEventListener('click', accountButton);
 get('level').addEventListener('change', event => send('settings', {level: Number(event.target.value)}));
 get('gender').addEventListener('change', event => send('settings', {gender: event.target.value}));

@@ -3850,6 +3850,12 @@ class TestWebApp(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('text/html', response.headers['content-type'])
 
+    def test_phone_layout_and_script_agree(self):       # both must switch at the same size
+        import re
+        page = self.client.get('/').text
+        (in_script,), in_styles = re.findall(r"PHONE = matchMedia\('(.+?)'\)", page), re.findall(r'@media (.+?) \{', page)
+        self.assertIn(in_script, in_styles)
+
     def test_options_match_generationconfig(self):
         import generationconfig
         options = self.client.get('/api/options').json()
